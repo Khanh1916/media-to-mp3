@@ -10,7 +10,7 @@
 
 A high-performance, standalone desktop application and command-line utility built in pure Rust. Media to MP3 downloads video streams from YouTube and Facebook as high-fidelity audio (MP3, M4A, FLAC, WAV) and provides an integrated waveform audio editor for trimming, concatenating, and normalizing audio tracks.
 
-Engineered with eframe and egui, the application compiles into a single, compact binary (~5.8 MB) with instant launch, minimal memory usage (<30 MB RAM), and zero external runtime dependencies.
+Engineered with eframe and egui, the application compiles into a single, compact binary (~8 MB) with instant launch, a small memory footprint (about 55 MB RAM at idle), and zero external runtime dependencies.
 
 Built for two distinct workflows:
 - **Everyday Users**: Download the standalone executable (`MediaToMP3.exe`), double-click to launch the native GUI immediately with 1-click simplicity and zero terminal setup.

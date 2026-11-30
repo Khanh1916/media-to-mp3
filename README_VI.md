@@ -8,7 +8,7 @@
 
 [English](README.md) | Tiếng Việt
 
-Media to MP3 là app tải âm thanh từ video YouTube và Facebook, xuất ra file MP3, M4A, WAV hoặc FLAC kèm công cụ cắt và ghép nhạc trực quan. Dự án ban đầu tôi viết bằng Python, sau đó viết lại hoàn toàn bằng Rust thành một file binary duy nhất nặng khoảng 5.8 MB. App khởi động ngay, tốn chưa tới 30 MB RAM khi chạy, không cần cài Python hay virtualenv.
+Media to MP3 là app tải âm thanh từ video YouTube và Facebook, xuất ra file MP3, M4A, WAV hoặc FLAC kèm công cụ cắt và ghép nhạc trực quan. Dự án ban đầu tôi viết bằng Python, sau đó viết lại hoàn toàn bằng Rust thành một file binary duy nhất nặng khoảng 8 MB. App khởi động ngay, tốn khoảng 55 MB RAM khi rảnh, không cần cài Python hay virtualenv.
 
 Dự án phục vụ cả hai nhu cầu:
 - Người dùng bình thường: tải file `MediaToMP3.exe` ở trang release về nhấp đúp là mở giao diện đồ họa dùng ngay, 1 click, không cần cài đặt.
