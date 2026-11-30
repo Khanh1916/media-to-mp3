@@ -13,7 +13,7 @@ This project adheres to the [Contributor Covenant Code of Conduct](CODE_OF_CONDU
 ## Development Setup
 
 ### 1. Prerequisites
-- **Rust Toolchain**: Install via [rustup](https://rustup.rs/) (Rust 1.92+).
+- **Rust Toolchain**: Install via [rustup](https://rustup.rs/) (Rust 1.95+).
 - **FFmpeg & yt-dlp**: Ensure `ffmpeg` and `yt-dlp` are installed and accessible in your system `PATH`.
 - **System Libraries (Linux only)**:
   ```bash

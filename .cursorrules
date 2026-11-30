@@ -2,7 +2,7 @@
 
 ## Context & Technology Stack
 - You are working on **Media to MP3**, a pure Rust 2021 desktop application and CLI tool.
-- Main crates: `eframe = "0.29"`, `egui = "0.29"`, `rfd = "0.15"`, `clap = "4.5"`, `serde = "1.0"`, `indicatif = "0.17"`, `which = "7.0"`, `arboard = "3.4"`.
+- Main crates: `eframe = "0.37"`, `egui = "0.37"`, `rfd = "0.15"`, `clap = "4.5"`, `serde = "1.0"`, `indicatif = "0.17"`, `which = "7.0"`, `arboard = "3.4"`.
 - External binaries: `ffmpeg` and `yt-dlp`.
 - NO Python dependencies or runtimes are allowed in this repository.
 

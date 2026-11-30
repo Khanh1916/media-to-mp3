@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml/badge.svg)](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Khanh1916/media-to-mp3)](https://github.com/Khanh1916/media-to-mp3/releases)
-[![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/Khanh1916/media-to-mp3)
 
@@ -50,7 +50,7 @@ All exported audio is standardized to 44.1 kHz, 16-bit stereo (CD standard) for 
 
 - **FFmpeg**: Required for audio stream extraction, filtering, and format encoding. Must be available in system `PATH` or the working directory.
 - **yt-dlp**: Required for extracting media streams and metadata from supported platforms. Must be in system `PATH` or the working directory.
-- **Rust Toolchain** (1.92+): Only required when building from source code.
+- **Rust Toolchain** (1.95+): Only required when building from source code.
 
 ---
 

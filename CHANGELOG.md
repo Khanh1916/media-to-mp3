@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **GUI Toolkit Upgrade**: Upgraded `eframe` / `egui` from 0.29 to 0.37. The app now implements `eframe::App::ui`, uses `egui::Panel` for the header and status bar, and `CornerRadius` for the existing 6 px / 8 px corners. The Obsidian/Slate palette and Indigo accent are unchanged.
+- **Renderer**: eframe 0.37 renders through `wgpu` by default (previously `glow` / OpenGL).
+- **MSRV**: Raised the minimum supported Rust version from 1.80 to 1.95, as required by egui 0.37.
+
 ## [2.0.0] - 2026-11-22
 
 ### Changed (Complete Architecture Rewrite)
