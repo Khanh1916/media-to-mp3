@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml/badge.svg)](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Khanh1916/media-to-mp3?display_name=tag)](https://github.com/Khanh1916/media-to-mp3/releases)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/Khanh1916/media-to-mp3)
 
@@ -61,7 +61,7 @@ App cần hai công cụ dòng lệnh có sẵn trong `PATH` (hoặc đặt chun
 
 ## Tự build
 
-Bạn cần cài sẵn Rust 1.80 trở lên:
+Bạn cần cài sẵn Rust 1.92 trở lên:
 
 ```bash
 git clone https://github.com/Khanh1916/media-to-mp3.git
