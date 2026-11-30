@@ -322,10 +322,7 @@ impl eframe::App for MediaToMp3App {
                     }
 
                     // Open save directory button
-                    if ui
-                        .button(format!("📁 {}", t("btn_open_folder", &[])))
-                        .clicked()
-                    {
+                    if ui.button(t("btn_open_folder", &[])).clicked() {
                         open_path_in_explorer(&self.output_dir);
                     }
                 });
@@ -972,10 +969,7 @@ fn render_queue_card(ui: &mut egui::Ui, item: &QueueItem, app: &mut MediaToMp3Ap
                         if ui.button(format!("▶ {}", t("btn_play", &[]))).clicked() {
                             play_audio_file(&item.file_path);
                         }
-                        if ui
-                            .button(format!("📁 {}", t("btn_open_folder", &[])))
-                            .clicked()
-                        {
+                        if ui.button(t("btn_open_folder", &[])).clicked() {
                             open_path_in_explorer(&item.file_path);
                         }
                     } else if item.status == ERROR || item.status == CANCELLED {

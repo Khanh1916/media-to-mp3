@@ -98,6 +98,16 @@ mod tests {
     }
 
     #[test]
+    fn test_open_folder_label_has_single_icon() {
+        // gui.rs shows this label as-is, so the folder icon must come from strings.json once.
+        for lang in ["vi", "en"] {
+            let label = &STRINGS_MAP[lang]["btn_open_folder"];
+            assert!(label.starts_with("📂 "), "{lang}: {label}");
+            assert_eq!(label.matches(['📁', '📂']).count(), 1, "{lang}: {label}");
+        }
+    }
+
+    #[test]
     fn test_i18n_language_and_params() {
         set_language("en");
         assert_eq!(get_language(), "en");
