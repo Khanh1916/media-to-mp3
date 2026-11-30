@@ -2,7 +2,7 @@
 
 ## Claude Code notes
 
-- Project is written in pure Rust (2021 edition, MSRV 1.80+). Zero Python runtime.
+- Project is written in pure Rust (2021 edition, MSRV 1.92+). Zero Python runtime.
 - Shell is PowerShell on Windows 11. Run `cargo test` and `cargo check` before full release builds.
 - All code must pass `cargo clippy --all-targets -- -D warnings` and `cargo fmt -- --check`.
 - External binaries required at runtime: `ffmpeg` and `yt-dlp`. Tests must run offline without requiring network access.
