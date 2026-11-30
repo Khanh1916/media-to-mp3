@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Emoji & Icons**: egui 0.37 no longer bundles emoji fonts. The `system_fonts` feature draws icons such as ✂ 📁 ⏱ 💾 from the OS emoji fonts, now in colour.
 - **MSRV**: Raised the minimum supported Rust version from 1.80 to 1.95, as required by egui 0.37.
 
+### Fixed
+- **Duplicate Folder Icon**: The "Open folder" buttons showed two folder icons (`📁 📂`). The icon now comes only from the translation string.
+
 ## [2.0.0] - 2026-11-22
 
 ### Changed (Complete Architecture Rewrite)
