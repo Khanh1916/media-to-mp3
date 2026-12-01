@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml/badge.svg)](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Khanh1916/media-to-mp3?display_name=tag)](https://github.com/Khanh1916/media-to-mp3/releases)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/Khanh1916/media-to-mp3)
 
 [English](README.md) | Tiếng Việt
 
-Media to MP3 là app tải âm thanh từ video YouTube và Facebook, xuất ra file MP3, M4A, WAV hoặc FLAC kèm công cụ cắt và ghép nhạc trực quan. Dự án ban đầu tôi viết bằng Python, sau đó viết lại hoàn toàn bằng Rust thành một file binary duy nhất nặng khoảng 5.8 MB. App khởi động ngay, tốn chưa tới 30 MB RAM khi chạy, không cần cài Python hay virtualenv.
+Media to MP3 là app tải âm thanh từ video YouTube và Facebook, xuất ra file MP3, M4A, WAV hoặc FLAC kèm công cụ cắt và ghép nhạc trực quan. Dự án ban đầu tôi viết bằng Python, sau đó viết lại hoàn toàn bằng Rust thành một file binary duy nhất nặng khoảng 8 MB. App khởi động ngay, tốn khoảng 55 MB RAM khi rảnh, không cần cài Python hay virtualenv.
 
 Dự án phục vụ cả hai nhu cầu:
 - Người dùng bình thường: tải file `MediaToMP3.exe` ở trang release về nhấp đúp là mở giao diện đồ họa dùng ngay, 1 click, không cần cài đặt.
@@ -61,7 +61,7 @@ App cần hai công cụ dòng lệnh có sẵn trong `PATH` (hoặc đặt chun
 
 ## Tự build
 
-Bạn cần cài sẵn Rust 1.92 trở lên:
+Bạn cần cài sẵn Rust 1.95 trở lên:
 
 ```bash
 git clone https://github.com/Khanh1916/media-to-mp3.git

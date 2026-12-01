@@ -7,7 +7,7 @@ use crate::platform::{open_path_in_explorer, play_audio_file};
 use crate::queue::{is_active_status, DownloadQueue, QueueItem, CANCELLED, DONE, ERROR};
 use crate::version::VERSION;
 use arboard::Clipboard;
-use eframe::egui::{self, Color32, Pos2, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -219,7 +219,7 @@ fn setup_custom_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "system_unicode".to_owned(),
-                egui::FontData::from_owned(bytes),
+                Arc::new(egui::FontData::from_owned(bytes)),
             );
             fonts
                 .families
@@ -246,25 +246,25 @@ fn setup_custom_theme(ctx: &egui::Context) {
     // Widgets styling
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 30, 42);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(45, 52, 70));
-    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 33, 46);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 76));
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 45, 62);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(99, 102, 241));
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(99, 102, 241); // Accent Indigo
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248));
-    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     ctx.set_visuals(visuals);
 }
 
 impl eframe::App for MediaToMp3App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Request repaint if active downloads are running
         let is_exporting = self
             .export_progress
@@ -272,11 +272,11 @@ impl eframe::App for MediaToMp3App {
             .map(|p| p.is_some())
             .unwrap_or(false);
         if self.queue.is_busy() || is_exporting {
-            ctx.request_repaint_after(Duration::from_millis(150));
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
 
         // Top Navigation Bar
-        egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+        egui::Panel::top("top_header").show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
@@ -322,10 +322,7 @@ impl eframe::App for MediaToMp3App {
                     }
 
                     // Open save directory button
-                    if ui
-                        .button(format!("📁 {}", t("btn_open_folder", &[])))
-                        .clicked()
-                    {
+                    if ui.button(t("btn_open_folder", &[])).clicked() {
                         open_path_in_explorer(&self.output_dir);
                     }
                 });
@@ -334,7 +331,7 @@ impl eframe::App for MediaToMp3App {
         });
 
         // Bottom Status Bar
-        egui::TopBottomPanel::bottom("bottom_status").show(ctx, |ui| {
+        egui::Panel::bottom("bottom_status").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
@@ -385,7 +382,7 @@ impl eframe::App for MediaToMp3App {
         });
 
         // Central Panel
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
             ActiveTab::Download => self.render_download_tab(ui),
             ActiveTab::Editor => self.render_editor_tab(ui),
         });
@@ -399,7 +396,7 @@ impl MediaToMp3App {
         // Card 1: Input URL & Format Configuration
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(24, 28, 38))
-            .rounding(Rounding::same(8.0))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -583,7 +580,7 @@ impl MediaToMp3App {
         // Top Toolbar of Editor: Pick File
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(24, 28, 38))
-            .rounding(Rounding::same(8.0))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -631,7 +628,7 @@ impl MediaToMp3App {
         // Waveform Visualizer Card
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(20, 24, 33))
-            .rounding(Rounding::same(8.0))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(10.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -718,7 +715,7 @@ impl MediaToMp3App {
         // Trimming Inputs & Precision Controls
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(24, 28, 38))
-            .rounding(Rounding::same(8.0))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -800,7 +797,7 @@ impl MediaToMp3App {
         // Export Controls Card
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(24, 28, 38))
-            .rounding(Rounding::same(8.0))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -939,7 +936,7 @@ impl MediaToMp3App {
 fn render_queue_card(ui: &mut egui::Ui, item: &QueueItem, app: &mut MediaToMp3App) {
     egui::Frame::group(ui.style())
         .fill(Color32::from_rgb(26, 30, 42))
-        .rounding(Rounding::same(6.0))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -972,10 +969,7 @@ fn render_queue_card(ui: &mut egui::Ui, item: &QueueItem, app: &mut MediaToMp3Ap
                         if ui.button(format!("▶ {}", t("btn_play", &[]))).clicked() {
                             play_audio_file(&item.file_path);
                         }
-                        if ui
-                            .button(format!("📁 {}", t("btn_open_folder", &[])))
-                            .clicked()
-                        {
+                        if ui.button(t("btn_open_folder", &[])).clicked() {
                             open_path_in_explorer(&item.file_path);
                         }
                     } else if item.status == ERROR || item.status == CANCELLED {

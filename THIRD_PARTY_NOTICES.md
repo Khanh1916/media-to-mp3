@@ -7,7 +7,7 @@ The binary distributions and runtime depend on or link with the following third-
 
 | Crate | Version | License | Upstream Repository |
 |---|---|---|---|
-| [eframe](https://crates.io/crates/eframe) / [egui](https://crates.io/crates/egui) | 0.29 | MIT / Apache-2.0 | https://github.com/emilk/egui |
+| [eframe](https://crates.io/crates/eframe) / [egui](https://crates.io/crates/egui) | 0.37 | MIT / Apache-2.0 | https://github.com/emilk/egui |
 | [rfd](https://crates.io/crates/rfd) | 0.15 | MIT | https://github.com/PolyMeilex/rfd |
 | [serde](https://crates.io/crates/serde) / [serde_json](https://crates.io/crates/serde_json) | 1.0 | MIT / Apache-2.0 | https://github.com/serde-rs/serde |
 | [regex](https://crates.io/crates/regex) | 1.10 | MIT / Apache-2.0 | https://github.com/rust-lang/regex |

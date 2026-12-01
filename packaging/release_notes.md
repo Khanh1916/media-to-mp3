@@ -7,7 +7,7 @@
 | **macOS** (Apple Silicon M1/M2/M3/M4) | `media-to-mp3-macos-arm64.tar.gz` |
 | **macOS** (Intel x86_64) | `media-to-mp3-macos-x64.tar.gz` |
 
-Compact native binary built in pure Rust (~5.8 MB) with instant startup (<0.2s) and low memory footprint (<30 MB RAM).
+Compact native binary built in pure Rust (~8 MB) with instant startup (<0.2s) and low memory footprint (~55 MB RAM at idle).
 
 ### Windows
 1. Download `media-to-mp3-windows-x64.zip` and extract it.
@@ -39,7 +39,7 @@ media-to-mp3 --check
 | **macOS** (Apple Silicon M1/M2/M3/M4) | `media-to-mp3-macos-arm64.tar.gz` |
 | **macOS** (Intel x86_64) | `media-to-mp3-macos-x64.tar.gz` |
 
-Ứng dụng Rust thuần gọn nhẹ (~5.8 MB), khởi động tức thì (<0.2s), ngốn ít RAM (<30 MB).
+Ứng dụng Rust thuần gọn nhẹ (~8 MB), khởi động tức thì (<0.2s), ngốn ít RAM (~55 MB khi rảnh).
 
 **Windows:** Tải file `.zip`, giải nén rồi chạy `media-to-mp3.exe` (hoặc `run.bat`). Nếu SmartScreen cảnh báo, chọn **More info -> Run anyway**.
 

@@ -2,7 +2,7 @@
 name = "media-to-mp3"
 version = "2.0.0"
 edition = "2021"
-rust-version = "1.92"
+rust-version = "1.95"
 authors = ["KhanhNN <khanhnn@users.noreply.github.com>"]
 description = "High-performance Media to MP3 Downloader & Audio Editor in Rust (YouTube & Facebook)"
 readme = "README.md"
@@ -20,7 +20,18 @@ name = "media-to-mp3"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.29"
+# Render with glow (OpenGL) instead of eframe's default wgpu: idle RAM stays near 55 MB
+# instead of ~420 MB, and the release binary is about 5 MB smaller.
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    # egui 0.37 no longer bundles emoji fonts; this draws ✂ 📁 ⏱ 💾 from the OS fonts.
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -32,6 +43,12 @@ once_cell = "1.19"
 arboard = "3.4"
 indicatif = "0.18"
 which = "8.0"
+
+# Turning off eframe's default features also drops `winit/default`. Keep it on Linux so
+# libwayland is loaded at runtime (no libwayland-dev at build time) and Wayland windows
+# still get client-side decorations.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = "0.30"
 
 [dev-dependencies]
 tempfile = "3.10"

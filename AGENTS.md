@@ -8,10 +8,10 @@ Welcome, autonomous agent! This document is the unified guide for AI coding agen
 
 **Media to MP3** is a high-performance, lightweight, pure **Rust** desktop application and CLI tool that downloads video audio from YouTube and Facebook as MP3 (up to 320 kbps), M4A, WAV, or FLAC, with an integrated interactive audio editor (cut & join).
 
-- **Language & Edition**: Rust 2021 (MSRV: 1.92+)
-- **GUI Framework**: `eframe` / `egui 0.29` (Immediate mode GUI with hardware-accelerated rendering)
+- **Language & Edition**: Rust 2021 (MSRV: 1.95+)
+- **GUI Framework**: `eframe` / `egui 0.37` (Immediate mode GUI rendered through `glow` / OpenGL; eframe's default `wgpu` renderer is turned off because it raised idle RAM to ~420 MB)
 - **External CLI Engines**: `ffmpeg` (audio decoding, filtering, encoding, waveform analysis) and `yt-dlp` (metadata and stream extraction)
-- **Binary Size**: ~7.6 MB release binary (optimized with LTO & strip)
+- **Binary Size**: ~8.2 MB release binary on Windows (optimized with LTO & strip), ~55 MB RAM at idle
 - **Zero Python Runtime**: All legacy Python code has been completely replaced with native Rust.
 
 ---
@@ -22,7 +22,7 @@ Welcome, autonomous agent! This document is the unified guide for AI coding agen
 media-to-mp3/
 ├── Cargo.toml            # Rust manifest, dependencies, optimized release profiles
 ├── rustfmt.toml          # Code formatting rules
-├── clippy.toml           # Linter configuration (MSRV 1.92.0)
+├── clippy.toml           # Linter configuration (MSRV 1.95.0)
 ├── AGENTS.md             # Universal AI Agent Specification
 ├── CLAUDE.md             # Claude Code development guidelines
 ├── .cursorrules          # Cursor AI IDE rules

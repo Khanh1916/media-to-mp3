@@ -3,8 +3,8 @@
 This repository is **Media to MP3**, a high-performance native desktop tool and CLI utility built in **pure Rust** for downloading and editing audio from YouTube and Facebook.
 
 ## Tech Stack
-- **Rust 2021 Edition** (MSRV 1.92+)
-- **GUI**: `eframe` / `egui 0.29`
+- **Rust 2021 Edition** (MSRV 1.95+)
+- **GUI**: `eframe` / `egui 0.37`
 - **File Dialogs**: `rfd 0.15`
 - **CLI Parser**: `clap 4.5` (derive)
 - **External CLI Tools**: `ffmpeg`, `yt-dlp`
