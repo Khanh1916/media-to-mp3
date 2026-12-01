@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml/badge.svg)](https://github.com/Khanh1916/media-to-mp3/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Khanh1916/media-to-mp3)](https://github.com/Khanh1916/media-to-mp3/releases)
-[![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/Khanh1916/media-to-mp3)
 
@@ -10,7 +10,7 @@
 
 A high-performance, standalone desktop application and command-line utility built in pure Rust. Media to MP3 downloads video streams from YouTube and Facebook as high-fidelity audio (MP3, M4A, FLAC, WAV) and provides an integrated waveform audio editor for trimming, concatenating, and normalizing audio tracks.
 
-Engineered with eframe and egui, the application compiles into a single, compact binary (~5.8 MB) with instant launch, minimal memory usage (<30 MB RAM), and zero external runtime dependencies.
+Engineered with eframe and egui, the application compiles into a single, compact binary (~8 MB) with instant launch, a small memory footprint (about 55 MB RAM at idle), and zero external runtime dependencies.
 
 Built for two distinct workflows:
 - **Everyday Users**: Download the standalone executable (`MediaToMP3.exe`), double-click to launch the native GUI immediately with 1-click simplicity and zero terminal setup.
@@ -50,7 +50,7 @@ All exported audio is standardized to 44.1 kHz, 16-bit stereo (CD standard) for 
 
 - **FFmpeg**: Required for audio stream extraction, filtering, and format encoding. Must be available in system `PATH` or the working directory.
 - **yt-dlp**: Required for extracting media streams and metadata from supported platforms. Must be in system `PATH` or the working directory.
-- **Rust Toolchain** (1.92+): Only required when building from source code.
+- **Rust Toolchain** (1.95+): Only required when building from source code.
 
 ---
 
