@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.1.0] - 2026-12-25
 
 ### Security
 - A crafted video title could run commands on Windows when you pressed Play. File names and links no longer pass through `cmd`.
