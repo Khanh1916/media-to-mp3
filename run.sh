@@ -1,19 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 1. Pre-built binary in same directory (release archive)
-if [ -f "$SCRIPT_DIR/media-to-mp3" ]; then
-    exec "$SCRIPT_DIR/media-to-mp3" "$@"
+# In a release archive the program lies next to this file.
+if [ ! -f "$DIR/Cargo.toml" ]; then
+    exec "$DIR/media-to-mp3" "$@"
 fi
 
-# 2. Development build
-BIN="$SCRIPT_DIR/target/release/media-to-mp3"
-
-if [ ! -f "$BIN" ]; then
-    echo "[media-to-mp3] Building release binary..."
-    (cd "$SCRIPT_DIR" && cargo build --release)
-fi
-
-exec "$BIN" "$@"
+# In the source folder: build what has changed (nothing to do takes no time), then run it.
+cargo build --release --manifest-path "$DIR/Cargo.toml"
+exec "$DIR/target/release/media-to-mp3" "$@"
