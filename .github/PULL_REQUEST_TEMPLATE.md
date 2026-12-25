@@ -16,6 +16,6 @@ Fixes #(issue number) or Addresses #(issue number)
 ## Quality Checklist
 - [ ] My code conforms to the style guidelines of this project (`cargo fmt -- --check`).
 - [ ] I have run `cargo clippy -- -D warnings` and resolved all warnings.
-- [ ] I have run `cargo test` and all 23+ tests pass.
+- [ ] I have run `cargo test` and all tests pass.
 - [ ] I have verified offline diagnostics via `cargo run -- --check`.
 - [ ] I have updated documentation or bilingual strings if applicable.
