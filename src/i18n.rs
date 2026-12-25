@@ -50,8 +50,12 @@ pub fn get_strip_emoji() -> bool {
     STRIP_EMOJI.load(Ordering::SeqCst)
 }
 
+pub fn is_language(lang: &str) -> bool {
+    lang == "vi" || lang == "en"
+}
+
 pub fn set_language(lang: &str) {
-    if lang == "vi" || lang == "en" {
+    if is_language(lang) {
         let mut l = CURRENT_LANGUAGE.lock().unwrap();
         *l = lang.to_string();
     }
@@ -105,6 +109,50 @@ mod tests {
             assert!(label.starts_with("📂 "), "{lang}: {label}");
             assert_eq!(label.matches(['📁', '📂']).count(), 1, "{lang}: {label}");
         }
+    }
+
+    #[test]
+    fn test_both_languages_have_the_same_strings_and_placeholders() {
+        // `t` only fills in plain names: "{percent:.1f}" would be shown as it is.
+        let placeholder = Regex::new(r"\{([^}]*)\}").unwrap();
+        let names = |text: &str| -> Vec<String> {
+            let mut names: Vec<String> = placeholder
+                .captures_iter(text)
+                .map(|found| found[1].to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let (vi, en) = (&STRINGS_MAP["vi"], &STRINGS_MAP["en"]);
+        assert_eq!(vi.len(), en.len());
+        for (key, text) in vi {
+            let found = names(text);
+            assert_eq!(found, names(&en[key]), "{key}");
+            for name in found {
+                assert!(
+                    name.chars().all(|c| c.is_ascii_lowercase()),
+                    "{key}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_every_string_the_code_asks_for_exists() {
+        let sources = [
+            include_str!("audio.rs"),
+            include_str!("downloader.rs"),
+            include_str!("gui.rs"),
+            include_str!("gui/editor_tab.rs"),
+            include_str!("main.rs"),
+        ];
+        let call = Regex::new(r#"\bt\(\s*"([a-z0-9_]+)""#).unwrap();
+        let mut seen = 0;
+        for key in sources.iter().flat_map(|code| call.captures_iter(code)) {
+            assert!(STRINGS_MAP["vi"].contains_key(&key[1]), "{}", &key[1]);
+            seen += 1;
+        }
+        assert!(seen > 60, "only {seen} calls found");
     }
 
     #[test]

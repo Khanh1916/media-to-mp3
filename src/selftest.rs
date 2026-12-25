@@ -1,7 +1,8 @@
-use crate::audio::{self, ClipSpec};
-use crate::downloader::get_ffmpeg_path;
+use crate::audio::{self, ClipSpec, ExportOptions};
+use crate::downloader::{get_ffmpeg_path, get_ytdlp_path};
+use crate::process::background_command;
 use crate::version::VERSION;
-use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
 pub fn run_selftest() -> Result<(), String> {
     println!("Media to MP3 v{} | Rust Edition", VERSION);
@@ -13,9 +14,13 @@ pub fn run_selftest() -> Result<(), String> {
         }
         None => return Err("[FAIL] FFmpeg not found!".to_string()),
     };
+    match get_ytdlp_path() {
+        Some(p) => println!("[OK] yt-dlp - {}", p.display()),
+        None => println!("[WARN] yt-dlp not found, only the editor will work"),
+    }
 
     // Check encoders
-    let enc_output = Command::new(&ffmpeg)
+    let enc_output = background_command(&ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
         .map_err(|e| format!("Failed to run ffmpeg -encoders: {}", e))?;
@@ -30,7 +35,7 @@ pub fn run_selftest() -> Result<(), String> {
     }
 
     // Check filters
-    let filt_output = Command::new(&ffmpeg)
+    let filt_output = background_command(&ffmpeg)
         .args(["-hide_banner", "-filters"])
         .output()
         .map_err(|e| format!("Failed to run ffmpeg -filters: {}", e))?;
@@ -60,7 +65,7 @@ pub fn run_selftest() -> Result<(), String> {
 
     // 1. Generate test tone
     let tone_a = tmp_path.join("a.mp3");
-    let status = Command::new(&ffmpeg)
+    let status = background_command(&ffmpeg)
         .args([
             "-v",
             "error",
@@ -100,31 +105,26 @@ pub fn run_selftest() -> Result<(), String> {
         ClipSpec::new(tone_a.to_string_lossy().to_string(), 0.0, 2.0),
         ClipSpec::new(tone_a.to_string_lossy().to_string(), 1.0, 3.0),
     ];
-    let export_cmd = audio::build_export_command(
-        &clips,
-        &out_cut.to_string_lossy(),
-        "mp3",
-        "320",
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        false,
-        "Joined",
-        "Tester",
-        false,
-    )?;
-
-    audio::run_export(&export_cmd, 4.0, None::<fn(f64)>, None)?;
-    if out_cut.exists() {
+    let options = ExportOptions {
+        title: "Joined".to_string(),
+        artist: "Tester".to_string(),
+        ..Default::default()
+    };
+    let never = AtomicBool::new(false);
+    audio::export_audio(&clips, &out_cut, &options, &never, |_| {}).map_err(|e| e.message())?;
+    let joined = audio::probe(&out_cut)?;
+    if (joined.duration - 4.0).abs() < 0.2 {
         println!("[OK] cut & join -> mp3");
+    } else {
+        return Err(format!("Joined duration mismatch: {}", joined.duration));
     }
 
     // Peaks
-    let peaks = audio::load_peaks(&tone_a, 4.0, 50)?;
-    if !peaks.is_empty() {
-        println!("[OK] waveform peaks loaded (count: {})", peaks.len());
+    let peaks = audio::load_peaks(&tone_a, 4.0, 50, &never)?;
+    if peaks.is_empty() {
+        return Err("No waveform peaks".to_string());
     }
+    println!("[OK] waveform peaks loaded (count: {})", peaks.len());
 
     println!("All checks passed.");
     Ok(())

@@ -1,15 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use clap::builder::PossibleValuesParser;
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
-use media_to_mp3::downloader::{get_ffmpeg_path, MediaDownloader};
-use media_to_mp3::gui::MediaToMp3App;
+use media_to_mp3::audio::AUDIO_FORMATS;
+use media_to_mp3::clipboard::ClipboardMonitor;
+use media_to_mp3::config::load_settings;
+use media_to_mp3::downloader::{
+    default_download_dir, DownloadEvent, DownloadRequest, Downloader, MediaDownloader,
+};
+use media_to_mp3::gui::{format_eta, format_speed, MediaToMp3App};
 use media_to_mp3::i18n::{self, t};
 use media_to_mp3::selftest::run_selftest;
 use media_to_mp3::version::VERSION;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,9 +28,9 @@ struct Args {
     #[arg(name = "URL")]
     urls: Vec<String>,
 
-    /// Display language (vi / en)
-    #[arg(long, default_value = "vi")]
-    lang: String,
+    /// Display language, the saved one by default
+    #[arg(long, value_parser = ["vi", "en"])]
+    lang: Option<String>,
 
     /// Self-check FFmpeg and functions without network
     #[arg(long)]
@@ -34,12 +40,23 @@ struct Args {
     #[arg(short = 'o', long = "output")]
     output: Option<PathBuf>,
 
-    /// Audio format (mp3, m4a, wav, flac)
-    #[arg(short = 'f', long = "format", default_value = "mp3")]
+    /// Audio format
+    #[arg(
+        short = 'f',
+        long = "format",
+        default_value = "mp3",
+        ignore_case = true,
+        value_parser = PossibleValuesParser::new(AUDIO_FORMATS.iter().map(|f| f.key))
+    )]
     format: String,
 
-    /// MP3 quality (128, 192, 320 kbps)
-    #[arg(short = 'b', long = "bitrate", default_value = "320")]
+    /// MP3 quality in kbps
+    #[arg(
+        short = 'b',
+        long = "bitrate",
+        default_value = "320",
+        value_parser = PossibleValuesParser::new(AUDIO_FORMATS[0].bitrates)
+    )]
     bitrate: String,
 
     /// Do not embed thumbnail
@@ -54,7 +71,7 @@ struct Args {
     #[arg(long)]
     cli: bool,
 
-    /// Run background clipboard monitor
+    /// Print links as they are copied to the clipboard
     #[arg(long = "monitor")]
     monitor: bool,
 
@@ -76,148 +93,155 @@ fn main() {
     }
 
     let args = Args::parse();
-
-    // Set language
-    i18n::set_language(&args.lang);
+    match &args.lang {
+        Some(lang) => i18n::set_language(lang),
+        None => i18n::set_language(&load_settings(None::<&Path>).language),
+    }
 
     if args.check {
         if let Err(e) = run_selftest() {
             eprintln!("Selftest error: {}", e);
             std::process::exit(1);
         }
-        return;
+    } else if args.monitor {
+        print_copied_links();
+    } else if !args.urls.is_empty() {
+        std::process::exit(download_all(&args));
+    } else if args.cli && !args.gui {
+        eprintln!("{}", t("cli_need_url", &[]));
+        std::process::exit(2);
+    } else {
+        run_gui(args.lang);
     }
+}
 
-    if args.monitor {
-        println!("{}", t("switch_clipboard", &[]));
-        let running = Arc::new(AtomicBool::new(true));
-        let r = running.clone();
-
-        let _monitor = media_to_mp3::clipboard::ClipboardMonitor::new(
-            move |url, platform| {
-                println!(
-                    "{}",
-                    t(
-                        "dlg_detect_title",
-                        &[("platform", &platform), ("url", &url)]
-                    )
-                );
-            },
-            std::time::Duration::from_millis(800),
-        );
-
-        println!("Clipboard monitor active. Press Ctrl+C to exit.");
-        while r.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        return;
+fn print_copied_links() {
+    println!("{}", t("cli_monitoring", &[]));
+    let _monitor = ClipboardMonitor::new(
+        |url, platform| {
+            let found = t("dlg_detect_title", &[("platform", &platform)]);
+            println!("{found}: {url}");
+        },
+        Duration::from_millis(800),
+    );
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
     }
+}
 
-    // If explicit CLI mode requested or URLs given, run CLI
-    if !args.urls.is_empty() || (args.cli && !args.gui) {
-        if args.urls.is_empty() {
-            println!("{}", t("cli_need_url", &[]));
-            return;
-        }
+/// Set by the first Ctrl+C. The running download then stops its tools and deletes its
+/// temporary files. A second Ctrl+C ends the program right away.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-        if get_ffmpeg_path().is_none() {
-            eprintln!("{}", t("cli_no_ffmpeg", &[]));
-            std::process::exit(1);
-        }
+#[cfg(windows)]
+fn catch_interrupts() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-        let downloader = MediaDownloader::new(args.output.clone());
-        let total = args.urls.len();
-        let mut done_count = 0;
+    unsafe extern "system" fn on_interrupt(_event: u32) -> i32 {
+        i32::from(!INTERRUPTED.swap(true, Ordering::SeqCst))
+    }
+    // SAFETY: the handler only touches an atomic and lives as long as the program.
+    unsafe { SetConsoleCtrlHandler(Some(on_interrupt), 1) };
+}
 
-        for (idx, url) in args.urls.iter().enumerate() {
-            println!(
-                "\n[{}/{}] {}",
-                idx + 1,
-                total,
-                t("cli_downloading", &[("url", url)])
-            );
-            println!("{}", t("cli_format", &[("fmt", &args.format)]));
-            println!(
-                "{}",
-                t(
-                    "cli_save_dir",
-                    &[("dir", &downloader.download_dir.to_string_lossy())]
-                )
-            );
+#[cfg(unix)]
+fn catch_interrupts() {
+    extern "C" fn on_interrupt(signal: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        // SAFETY: resetting a handler is allowed inside a handler.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only does what is allowed inside a signal handler.
+    unsafe { libc::signal(libc::SIGINT, handler) };
+}
 
-            let pb = ProgressBar::new(100);
-            pb.set_style(
-                ProgressStyle::default_bar()
-                    .template(
-                        "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}% ({eta})",
-                    )
-                    .unwrap()
-                    .progress_chars("#>-"),
-            );
+/// Downloads the links one after another. Returns the exit code: 0 only when all worked.
+fn download_all(args: &Args) -> i32 {
+    catch_interrupts();
+    let output_dir = args.output.clone().unwrap_or_else(default_download_dir);
+    let total = args.urls.len();
+    let mut done = 0;
 
-            let pb_progress = pb.clone();
-            let progress_cb = move |status: &str, percent: f64, _speed: u64, _eta: u64| {
-                if status == "converting" {
-                    pb_progress.set_message("⚡ Converting...");
-                } else {
-                    pb_progress.set_position(percent as u64);
-                }
-            };
-
-            let pb_finish = pb.clone();
-            let final_path_arc = Arc::new(std::sync::Mutex::new(String::new()));
-            let final_path_clone = final_path_arc.clone();
-
-            let finished_cb = move |path: String| {
-                pb_finish.finish_with_message("Done!");
-                *final_path_clone.lock().unwrap() = path;
-            };
-
-            let error_msg_arc = Arc::new(std::sync::Mutex::new(String::new()));
-            let error_msg_clone = error_msg_arc.clone();
-            let pb_err = pb.clone();
-
-            let error_cb = move |err: String| {
-                pb_err.abandon_with_message(format!("Error: {}", err));
-                *error_msg_clone.lock().unwrap() = err;
-            };
-
-            downloader.download_audio(
-                url,
-                &args.format,
-                &args.bitrate,
-                args.output.as_deref(),
-                !args.no_thumbnail,
-                !args.no_tags,
-                progress_cb,
-                finished_cb,
-                error_cb,
-            );
-
-            let err = error_msg_arc.lock().unwrap().clone();
-            if !err.is_empty() {
-                eprintln!("\n{}", t("err_prefix", &[("msg", &err)]));
-            } else {
-                let final_path = final_path_arc.lock().unwrap().clone();
-                println!("\n{}", t("cli_done", &[("path", &final_path)]));
-                done_count += 1;
-            }
-        }
-
+    for (index, url) in args.urls.iter().enumerate() {
+        let format = args.format.to_lowercase();
         println!(
-            "\n{}",
-            t(
-                "cli_summary",
-                &[
-                    ("done", &done_count.to_string()),
-                    ("total", &total.to_string())
-                ]
-            )
+            "\n[{}/{total}] {}",
+            index + 1,
+            t("cli_downloading", &[("url", url)])
         );
-        return;
+        println!("{}", t("cli_format", &[("fmt", &format)]));
+        println!(
+            "{}",
+            t("cli_save_dir", &[("dir", &output_dir.to_string_lossy())])
+        );
+
+        let request = DownloadRequest {
+            url: url.clone(),
+            format,
+            bitrate: args.bitrate.clone(),
+            output_dir: output_dir.clone(),
+            embed_thumbnail: !args.no_thumbnail,
+            parse_metadata: !args.no_tags,
+        };
+        let bar = progress_bar();
+        let result = MediaDownloader::new().download(&request, &INTERRUPTED, &mut |event| {
+            show_event(&bar, event);
+        });
+        bar.finish_and_clear();
+
+        match result {
+            Ok(path) => {
+                done += 1;
+                println!("{}", t("cli_done", &[("path", &path.to_string_lossy())]));
+            }
+            Err(error) => eprintln!("{}", t("err_prefix", &[("msg", &error.message())])),
+        }
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            break;
+        }
     }
 
-    // Default: Launch modern native GUI with eframe
+    println!(
+        "\n{}",
+        t(
+            "cli_summary",
+            &[("done", &done.to_string()), ("total", &total.to_string())]
+        )
+    );
+    i32::from(done < total)
+}
+
+fn progress_bar() -> ProgressBar {
+    let bar = ProgressBar::new(100);
+    let template = "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}% {msg}";
+    if let Ok(style) = ProgressStyle::with_template(template) {
+        bar.set_style(style.progress_chars("#>-"));
+    }
+    bar.set_message(t("st_connecting", &[]));
+    bar.enable_steady_tick(Duration::from_millis(120));
+    bar
+}
+
+fn show_event(bar: &ProgressBar, event: DownloadEvent) {
+    match event {
+        DownloadEvent::Title(title) => bar.println(title),
+        DownloadEvent::Downloading {
+            percent,
+            speed,
+            eta,
+        } => {
+            bar.set_position(percent as u64);
+            bar.set_message(format!("{} · ETA {}", format_speed(speed), format_eta(eta)));
+        }
+        DownloadEvent::Converting => {
+            bar.set_position(100);
+            bar.set_message(t("cli_converting", &[]));
+        }
+    }
+}
+
+fn run_gui(language: Option<String>) {
     let icon_data = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([960.0, 680.0])
@@ -236,6 +260,6 @@ fn main() {
     let _ = eframe::run_native(
         "Media to MP3",
         native_options,
-        Box::new(|cc| Ok(Box::new(MediaToMp3App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(MediaToMp3App::new(cc, language)))),
     );
 }

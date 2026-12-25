@@ -1,17 +1,44 @@
-use crate::audio::{self, AudioInfo, ClipSpec};
+//! The window: header, status bar, download tab and queue. The editor tab has its own file.
+
+mod editor_tab;
+
+use crate::audio::{self, audio_format, AudioFormat, AUDIO_FORMATS};
 use crate::clipboard::ClipboardMonitor;
-use crate::config::{load_settings, save_settings, Settings};
-use crate::downloader::{get_ffmpeg_path, MediaDownloader};
+use crate::config::{config_path, load_settings, save_settings, Settings};
+use crate::downloader::{
+    default_download_dir, extract_links, get_ffmpeg_path, get_ytdlp_path, identify_platform,
+    Downloader, MediaDownloader,
+};
 use crate::i18n::{self, t};
 use crate::platform::{open_path_in_explorer, play_audio_file};
-use crate::queue::{is_active_status, DownloadQueue, QueueItem, CANCELLED, DONE, ERROR};
+use crate::queue::{
+    is_active_status, DownloadQueue, QueueItem, CANCELLED, CONVERTING, DONE, DOWNLOADING, ERROR,
+};
 use crate::version::VERSION;
 use arboard::Clipboard;
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Sense, Stroke, Vec2};
+use editor_tab::EditorTab;
+use eframe::egui::{
+    self, Align, Button, Color32, CornerRadius, Label, Layout, ProgressBar, RichText, Stroke,
+    ViewportCommand,
+};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const CARD_FILL: Color32 = Color32::from_rgb(24, 28, 38);
+const ITEM_FILL: Color32 = Color32::from_rgb(26, 30, 42);
+const MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+const FAINT: Color32 = Color32::from_rgb(100, 116, 139);
+const INDIGO: Color32 = Color32::from_rgb(99, 102, 241);
+const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+const RED: Color32 = Color32::from_rgb(239, 68, 68);
+const BLUE: Color32 = Color32::from_rgb(59, 130, 246);
+const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+
+/// More copied links than this are not worth asking about, the oldest ones go.
+const MAX_DETECTED_LINKS: usize = 20;
+const VISIBLE_DETECTED_LINKS: usize = 4;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum ActiveTab {
@@ -19,185 +46,231 @@ pub enum ActiveTab {
     Editor,
 }
 
-pub struct MediaToMp3App {
-    // Navigation
-    tab: ActiveTab,
+/// What the window works with. Tests put in their own parts.
+pub struct AppParts {
+    pub settings: Settings,
+    pub settings_path: PathBuf,
+    pub downloader: Arc<dyn Downloader>,
+    pub watch_clipboard: bool,
+}
 
-    // Settings
+pub struct MediaToMp3App {
+    tab: ActiveTab,
+    /// Also the current choices in the download tab. New downloads always read them here.
     settings: Settings,
+    settings_path: PathBuf,
     output_dir: PathBuf,
 
-    // Tab 1: Download Queue State
     url_input: String,
-    selected_format: String,
-    selected_bitrate: String,
-    embed_thumbnail: bool,
-    parse_metadata: bool,
-    auto_clipboard: bool,
-    queue: Arc<DownloadQueue>,
+    queue: DownloadQueue,
     clipboard_monitor: Option<ClipboardMonitor>,
+    copied_links: Receiver<DetectedLink>,
+    /// Copied links that wait for the user's decision.
+    detected: Vec<DetectedLink>,
 
-    // Notification toast
-    toast_msg: Option<(String, Instant, bool)>,
+    editor: EditorTab,
+    tools: ToolStatus,
+    toast: Option<Toast>,
+    asking_to_quit: bool,
+    quit_confirmed: bool,
+}
 
-    // Tab 2: Audio Editor State
-    editor_file: Option<PathBuf>,
-    audio_info: Option<AudioInfo>,
-    peaks: Vec<f32>,
-    is_loading_audio: bool,
-    clip_start: f64,
-    clip_end: f64,
-    start_str: String,
-    end_str: String,
-    fade_in: f64,
-    fade_out: f64,
-    crossfade: f64,
-    gain_db: f64,
-    normalize: bool,
-    export_fmt: String,
-    export_bitrate: String,
-    export_title: String,
-    export_artist: String,
-    keep_cover: bool,
-    export_progress: Arc<Mutex<Option<f64>>>,
-    cancel_export_flag: Arc<AtomicBool>,
+#[derive(Debug, Clone, PartialEq)]
+struct DetectedLink {
+    url: String,
+    platform: String,
+}
+
+struct Toast {
+    text: String,
+    is_error: bool,
+    shown: Instant,
+}
+
+impl Toast {
+    fn time_left(&self) -> Duration {
+        let seconds = if self.is_error { 10 } else { 4 };
+        Duration::from_secs(seconds).saturating_sub(self.shown.elapsed())
+    }
+}
+
+/// Which tools are installed. Looking for them searches the whole PATH, too much for every
+/// frame.
+struct ToolStatus {
+    checked: Instant,
+    ffmpeg: bool,
+    ytdlp: bool,
+}
+
+impl ToolStatus {
+    fn check() -> Self {
+        Self {
+            checked: Instant::now(),
+            ffmpeg: get_ffmpeg_path().is_some(),
+            ytdlp: get_ytdlp_path().is_some(),
+        }
+    }
 }
 
 impl MediaToMp3App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_custom_fonts(&cc.egui_ctx);
-        setup_custom_theme(&cc.egui_ctx);
+    /// `language` wins over the saved one, for a start with `--lang`.
+    pub fn new(cc: &eframe::CreationContext<'_>, language: Option<String>) -> Self {
+        let mut settings = load_settings(None::<&Path>);
+        if let Some(language) = language {
+            settings.language = language;
+        }
+        let parts = AppParts {
+            settings,
+            settings_path: config_path(),
+            downloader: Arc::new(MediaDownloader::new()),
+            watch_clipboard: true,
+        };
+        Self::with_parts(&cc.egui_ctx, parts)
+    }
 
-        let settings = load_settings(None::<&Path>);
+    pub fn with_parts(ctx: &egui::Context, parts: AppParts) -> Self {
+        setup_custom_fonts(ctx);
+        setup_custom_theme(ctx);
+        let settings = parts.settings;
         i18n::set_language(&settings.language);
 
-        let out_dir = if settings.download_dir.is_empty() {
-            crate::downloader::default_download_dir()
+        let output_dir = if settings.download_dir.is_empty() {
+            default_download_dir()
         } else {
             PathBuf::from(&settings.download_dir)
         };
 
-        let downloader = MediaDownloader::new(Some(out_dir.clone()));
-        let queue = Arc::new(DownloadQueue::new(downloader, None));
-
-        let auto_clip = settings.clipboard_monitor;
-        let mut app = Self {
-            tab: ActiveTab::Download,
-            settings: settings.clone(),
-            output_dir: out_dir,
-            url_input: String::new(),
-            selected_format: settings.format,
-            selected_bitrate: settings.bitrate,
-            embed_thumbnail: settings.embed_thumbnail,
-            parse_metadata: settings.parse_metadata,
-            auto_clipboard: auto_clip,
-            queue,
-            clipboard_monitor: None,
-            toast_msg: None,
-
-            editor_file: None,
-            audio_info: None,
-            peaks: Vec::new(),
-            is_loading_audio: false,
-            clip_start: 0.0,
-            clip_end: 0.0,
-            start_str: "0:00.0".to_string(),
-            end_str: "0:00.0".to_string(),
-            fade_in: 0.0,
-            fade_out: 0.0,
-            crossfade: 0.0,
-            gain_db: 0.0,
-            normalize: false,
-            export_fmt: "mp3".to_string(),
-            export_bitrate: "320".to_string(),
-            export_title: String::new(),
-            export_artist: String::new(),
-            keep_cover: true,
-            export_progress: Arc::new(Mutex::new(None)),
-            cancel_export_flag: Arc::new(AtomicBool::new(false)),
+        // Background threads cannot draw, they only wake the window up.
+        let wake: Arc<dyn Fn() + Send + Sync> = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
         };
 
-        if auto_clip {
-            app.start_clipboard_monitor();
+        let (sender, copied_links) = mpsc::channel();
+        let clipboard_monitor = parts.watch_clipboard.then(|| {
+            let wake = wake.clone();
+            let monitor = ClipboardMonitor::new(
+                move |url, platform| {
+                    if sender.send(DetectedLink { url, platform }).is_ok() {
+                        wake();
+                    }
+                },
+                Duration::from_millis(800),
+            );
+            monitor.set_enabled(settings.clipboard_monitor);
+            monitor
+        });
+
+        Self {
+            tab: ActiveTab::Download,
+            settings,
+            settings_path: parts.settings_path,
+            output_dir,
+            url_input: String::new(),
+            queue: DownloadQueue::new(parts.downloader, Some(wake.clone())),
+            clipboard_monitor,
+            copied_links,
+            detected: Vec::new(),
+            editor: EditorTab::new(wake),
+            tools: ToolStatus::check(),
+            toast: None,
+            asking_to_quit: false,
+            quit_confirmed: false,
         }
-
-        app
     }
 
-    fn show_toast(&mut self, msg: String, is_error: bool) {
-        self.toast_msg = Some((msg, Instant::now(), is_error));
+    pub fn queue(&self) -> &DownloadQueue {
+        &self.queue
     }
 
-    fn start_clipboard_monitor(&mut self) {
-        let q = self.queue.clone();
-        let fmt = self.selected_format.clone();
-        let bitrate = self.selected_bitrate.clone();
-        let embed_thumbnail = self.embed_thumbnail;
-        let parse_metadata = self.parse_metadata;
-        let out_dir = self.output_dir.to_string_lossy().to_string();
-
-        self.clipboard_monitor = Some(ClipboardMonitor::new(
-            move |url, _platform| {
-                let mut item = QueueItem::new(url);
-                item.fmt = fmt.clone();
-                item.bitrate = bitrate.clone();
-                item.embed_thumbnail = embed_thumbnail;
-                item.parse_metadata = parse_metadata;
-                item.output_dir = out_dir.clone();
-                let _ = q.add_item(item);
-            },
-            Duration::from_millis(800),
-        ));
-    }
-
-    fn stop_clipboard_monitor(&mut self) {
-        self.clipboard_monitor = None;
+    fn show_toast(&mut self, text: String, is_error: bool) {
+        self.toast = Some(Toast {
+            text,
+            is_error,
+            shown: Instant::now(),
+        });
     }
 
     fn save_current_settings(&mut self) {
-        self.settings.download_dir = self.output_dir.to_string_lossy().to_string();
-        self.settings.format = self.selected_format.clone();
-        self.settings.bitrate = self.selected_bitrate.clone();
-        self.settings.embed_thumbnail = self.embed_thumbnail;
-        self.settings.parse_metadata = self.parse_metadata;
-        self.settings.clipboard_monitor = self.auto_clipboard;
         self.settings.language = i18n::get_language();
-        let _ = save_settings(&self.settings, None::<&Path>);
+        let _ = save_settings(&self.settings, Some(&self.settings_path));
     }
 
-    pub fn load_audio_for_editor(&mut self, path: PathBuf) {
-        self.is_loading_audio = true;
-        self.editor_file = Some(path.clone());
+    /// Queues a link with the settings of this moment. False when it is already queued.
+    fn enqueue(&mut self, url: &str) -> bool {
+        self.detected.retain(|link| link.url != url);
+        let mut item = QueueItem::new(url.to_string());
+        item.fmt = self.settings.format.clone();
+        item.bitrate = self.settings.bitrate.clone();
+        item.embed_thumbnail = self.settings.embed_thumbnail;
+        item.parse_metadata = self.settings.parse_metadata;
+        item.output_dir = self.output_dir.to_string_lossy().into_owned();
+        self.queue.add_item(item)
+    }
 
-        match audio::probe(&path) {
-            Ok(info) => {
-                let dur = info.duration;
-                self.clip_start = 0.0;
-                self.clip_end = dur;
-                self.start_str = "0:00.0".to_string();
-                self.end_str = audio::format_time(dur, true);
-                self.export_title = info.title.clone();
-                self.export_artist = info.artist.clone();
-                self.audio_info = Some(info);
-
-                match audio::load_peaks(&path, dur, 160) {
-                    Ok(pks) => self.peaks = pks,
-                    Err(_) => self.peaks = vec![0.5; 160],
-                }
-                self.tab = ActiveTab::Editor;
-                self.show_toast(
-                    format!(
-                        "Loaded: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    false,
-                );
-            }
-            Err(e) => {
-                self.show_toast(format!("Failed to probe audio: {}", e), true);
-            }
+    /// Queues every link in the input field.
+    fn add_from_input(&mut self) {
+        let links = extract_links(&self.url_input);
+        if links.is_empty() {
+            self.show_toast(t("dlg_missing_link_msg", &[]), true);
+            return;
         }
-        self.is_loading_audio = false;
+        let added = links.iter().filter(|link| self.enqueue(link)).count();
+        self.url_input.clear();
+        self.report_added(added);
+    }
+
+    fn report_added(&mut self, added: usize) {
+        if added > 0 {
+            self.show_toast(t("msg_added", &[("n", &added.to_string())]), false);
+        } else {
+            self.show_toast(t("msg_already_queued", &[]), true);
+        }
+    }
+
+    /// Asks about a copied link, unless it is already queued or on screen. Returns whether
+    /// there is something new to see.
+    pub fn offer_link(&mut self, url: String, platform: String) -> bool {
+        let known = self.detected.iter().any(|link| link.url == url)
+            || self.queue.contains_unfinished(&url)
+            || self.url_input.contains(&url);
+        if known {
+            return false;
+        }
+        if self.detected.len() == MAX_DETECTED_LINKS {
+            self.detected.remove(0);
+        }
+        self.detected.push(DetectedLink { url, platform });
+        true
+    }
+
+    fn is_busy(&self) -> bool {
+        self.queue.is_busy() || self.editor.is_exporting()
+    }
+
+    pub fn open_in_editor(&mut self, file: &Path) {
+        if file.is_file() {
+            self.editor.open_files([file.to_path_buf()]);
+            self.tab = ActiveTab::Editor;
+        } else {
+            self.show_toast(t("file_not_found", &[]), true);
+        }
+    }
+
+    /// Exports the clips in the editor, as after choosing `target` in the save dialog.
+    pub fn export_to(&mut self, target: PathBuf) {
+        self.editor.export_to(target);
+    }
+
+    /// Asks first when closing the window would interrupt a download or an export.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && !self.quit_confirmed && self.is_busy() {
+            self.asking_to_quit = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
     }
 }
 
@@ -264,114 +337,116 @@ fn setup_custom_theme(ctx: &egui::Context) {
 }
 
 impl eframe::App for MediaToMp3App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Request repaint if active downloads are running
-        let is_exporting = self
-            .export_progress
-            .lock()
-            .map(|p| p.is_some())
-            .unwrap_or(false);
-        if self.queue.is_busy() || is_exporting {
-            ui.ctx().request_repaint_after(Duration::from_millis(150));
+    /// Runs before every frame, and also while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut anything_new = false;
+        while let Ok(link) = self.copied_links.try_recv() {
+            anything_new |= self.offer_link(link.url, link.platform);
+        }
+        if anything_new && !ctx.input(|i| i.focused) {
+            // The question waits in the window, so make its taskbar button blink.
+            let attention = egui::UserAttentionType::Informational;
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
         }
 
-        // Top Navigation Bar
+        self.editor.poll();
+        if let Some((text, is_error)) = self.editor.take_message() {
+            self.show_toast(text, is_error);
+        }
+        self.handle_close_request(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.tools.checked.elapsed() > Duration::from_secs(5) {
+            self.tools = ToolStatus::check();
+        }
+
+        self.render_header(ui);
+        self.render_status_bar(ui);
+        self.render_detected_links(ui);
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            ActiveTab::Download => self.render_download_tab(ui),
+            ActiveTab::Editor => self.editor.ui(ui, &self.output_dir),
+        });
+        self.render_toast(ui.ctx());
+        if self.asking_to_quit {
+            self.render_quit_question(ui.ctx());
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.clipboard_monitor = None;
+        // Give the tools time to stop, so no half-finished file stays behind.
+        self.queue.close(Duration::from_secs(5));
+        self.editor.close(Duration::from_secs(5));
+    }
+}
+
+impl MediaToMp3App {
+    fn render_header(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top_header").show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.heading("Media to MP3");
-                ui.colored_label(Color32::from_rgb(148, 163, 184), format!("v{}", VERSION));
-
+                ui.colored_label(MUTED, format!("v{VERSION}"));
                 ui.add_space(24.0);
 
-                // Tab Switcher
-                let dl_btn = ui.selectable_label(
-                    self.tab == ActiveTab::Download,
-                    format!("↓ {}", t("tab_download", &[])),
-                );
-                if dl_btn.clicked() {
-                    self.tab = ActiveTab::Download;
+                for (tab, label) in [
+                    (ActiveTab::Download, format!("↓ {}", t("tab_download", &[]))),
+                    (ActiveTab::Editor, format!("✂ {}", t("tab_editor", &[]))),
+                ] {
+                    if ui.selectable_label(self.tab == tab, label).clicked() {
+                        self.tab = tab;
+                    }
                 }
 
-                let ed_btn = ui.selectable_label(
-                    self.tab == ActiveTab::Editor,
-                    format!("✂ {}", t("tab_editor", &[])),
-                );
-                if ed_btn.clicked() {
-                    self.tab = ActiveTab::Editor;
-                }
-
-                // Right-aligned controls
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(4.0);
-                    // Language switch button
-                    let cur_lang = i18n::get_language();
-                    let lang_label = if cur_lang == "vi" {
-                        "VI | Tiếng Việt"
+                    let (label, other) = if i18n::get_language() == "vi" {
+                        ("VI | Tiếng Việt", "en")
                     } else {
-                        "EN | English"
+                        ("EN | English", "vi")
                     };
-                    if ui.button(lang_label).clicked() {
-                        if cur_lang == "vi" {
-                            i18n::set_language("en");
-                        } else {
-                            i18n::set_language("vi");
-                        }
+                    if ui.button(label).clicked() {
+                        i18n::set_language(other);
                         self.save_current_settings();
                     }
-
-                    // Open save directory button
-                    if ui.button(t("btn_open_folder", &[])).clicked() {
-                        open_path_in_explorer(&self.output_dir);
+                    if ui.button(t("btn_open_folder", &[])).clicked()
+                        && !open_path_in_explorer(&self.output_dir)
+                    {
+                        self.show_toast(t("file_not_found", &[]), true);
                     }
                 });
             });
             ui.add_space(8.0);
         });
+    }
 
-        // Bottom Status Bar
+    fn render_status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("bottom_status").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
-                // FFmpeg indicator
-                if get_ffmpeg_path().is_some() {
-                    ui.colored_label(Color32::from_rgb(34, 197, 94), "● FFmpeg: Ready");
-                } else {
-                    ui.colored_label(Color32::from_rgb(239, 68, 68), "● FFmpeg: Missing");
-                }
-
+                tool_indicator(ui, "FFmpeg", self.tools.ffmpeg, "ffmpeg_missing");
+                tool_indicator(ui, "yt-dlp", self.tools.ytdlp, "ytdlp_missing");
                 ui.separator();
-
-                // Clipboard monitor indicator
-                if self.auto_clipboard {
-                    ui.colored_label(Color32::from_rgb(34, 197, 94), "● Clipboard: Active");
+                if self.settings.clipboard_monitor {
+                    ui.colored_label(GREEN, format!("● {}", t("clipboard_on", &[])));
                 } else {
-                    ui.colored_label(Color32::from_rgb(148, 163, 184), "○ Clipboard: Off");
+                    ui.colored_label(MUTED, format!("○ {}", t("clipboard_off", &[])));
                 }
 
-                // Toast notification
-                if let Some((ref msg, time, is_err)) = self.toast_msg {
-                    if time.elapsed() < Duration::from_secs(4) {
-                        ui.separator();
-                        let color = if is_err {
-                            Color32::from_rgb(239, 68, 68)
-                        } else {
-                            Color32::from_rgb(34, 197, 94)
-                        };
-                        ui.colored_label(color, msg);
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(6.0);
-                    let folder_btn = ui.small_button(format!("📁 {}", self.output_dir.display()));
-                    if folder_btn.clicked() {
-                        if let Some(folder) = rfd::FileDialog::new()
+                    let path = self.output_dir.to_string_lossy();
+                    let folder = Button::new(format!("📁 {path}")).small().truncate();
+                    if ui.add(folder).on_hover_text(path).clicked() {
+                        let picked = rfd::FileDialog::new()
                             .set_directory(&self.output_dir)
-                            .pick_folder()
-                        {
+                            .pick_folder();
+                        if let Some(folder) = picked {
+                            self.settings.download_dir = folder.to_string_lossy().into_owned();
                             self.output_dir = folder;
                             self.save_current_settings();
                         }
@@ -380,157 +455,117 @@ impl eframe::App for MediaToMp3App {
             });
             ui.add_space(4.0);
         });
+    }
 
-        // Central Panel
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            ActiveTab::Download => self.render_download_tab(ui),
-            ActiveTab::Editor => self.render_editor_tab(ui),
+    /// A message above the status bar. Clicks go through it, and it leaves by itself.
+    fn render_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else { return };
+        let time_left = toast.time_left();
+        if time_left.is_zero() {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(time_left);
+        let color = if toast.is_error { RED } else { GREEN };
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -44.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .stroke(Stroke::new(1.0_f32, color))
+                    .show(ui, |ui| {
+                        ui.set_max_width(640.0);
+                        ui.colored_label(color, &toast.text);
+                    });
+            });
+    }
+
+    /// The question about copied links. Nothing is downloaded before the user agrees.
+    fn render_detected_links(&mut self, ui: &mut egui::Ui) {
+        if self.detected.is_empty() {
+            return;
+        }
+        let links = self.detected.clone();
+        egui::Panel::top("detected_links").show(ui, |ui| {
+            ui.add_space(6.0);
+            for link in links.iter().rev().take(VISIBLE_DETECTED_LINKS) {
+                ui.push_id(&link.url, |ui| self.render_detected_link(ui, link));
+            }
+            if links.len() > 1 {
+                let count = links.len().to_string();
+                ui.horizontal(|ui| {
+                    if ui.button(t("btn_add_all", &[("n", &count)])).clicked() {
+                        let added = links.iter().filter(|link| self.enqueue(&link.url)).count();
+                        self.report_added(added);
+                    }
+                    if ui.button(t("btn_ignore_all", &[])).clicked() {
+                        self.detected.clear();
+                    }
+                });
+            }
+            ui.add_space(6.0);
         });
     }
-}
 
-impl MediaToMp3App {
+    fn render_detected_link(&mut self, ui: &mut egui::Ui, link: &DetectedLink) {
+        row_from_right(ui, |ui| {
+            if ui.button(t("btn_ignore", &[])).clicked() {
+                self.detected.retain(|known| known != link);
+            }
+            let add = Button::new(format!("+ {}", t("btn_add_queue", &[]))).fill(INDIGO);
+            if ui.add(add).clicked() {
+                let added = usize::from(self.enqueue(&link.url));
+                self.report_added(added);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.strong(t("dlg_detect_title", &[("platform", &link.platform)]));
+                ui.add(Label::new(RichText::new(&link.url).color(MUTED)).truncate());
+            });
+        });
+    }
+
+    fn render_quit_question(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::unique("quit_question")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.heading(t("dlg_quit_title", &[]));
+            ui.add_space(6.0);
+            ui.label(t("dlg_quit_msg", &[]));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button(t("btn_stay", &[])).clicked() {
+                    self.asking_to_quit = false;
+                }
+                if ui
+                    .add(Button::new(t("btn_quit", &[])).fill(RED.gamma_multiply(0.6)))
+                    .clicked()
+                {
+                    self.quit_confirmed = true;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+            });
+        });
+        if modal.should_close() {
+            self.asking_to_quit = false;
+        }
+    }
+
     fn render_download_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-
-        // Card 1: Input URL & Format Configuration
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(24, 28, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t("url_label", &[]));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .checkbox(&mut self.auto_clipboard, t("switch_clipboard", &[]))
-                            .changed()
-                        {
-                            if self.auto_clipboard {
-                                self.start_clipboard_monitor();
-                            } else {
-                                self.stop_clipboard_monitor();
-                            }
-                            self.save_current_settings();
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-
-                // URL Input Bar
-                ui.horizontal(|ui| {
-                    let text_edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.url_input)
-                            .hint_text(t("url_placeholder", &[]))
-                            .desired_width(ui.available_width() - 210.0),
-                    );
-
-                    // Paste button
-                    if ui.button(t("btn_paste", &[])).clicked() {
-                        if let Ok(mut cb) = Clipboard::new() {
-                            if let Ok(text) = cb.get_text() {
-                                self.url_input = text.trim().to_string();
-                            }
-                        }
-                    }
-
-                    // Add to Queue Button
-                    let add_btn = ui.add(
-                        egui::Button::new(format!("+ {}", t("btn_add_queue", &[])))
-                            .fill(Color32::from_rgb(99, 102, 241)),
-                    );
-
-                    if add_btn.clicked()
-                        || (text_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        let trimmed = self.url_input.trim().to_string();
-                        if !trimmed.is_empty() {
-                            let mut item = QueueItem::new(trimmed);
-                            item.fmt = self.selected_format.clone();
-                            item.bitrate = self.selected_bitrate.clone();
-                            item.embed_thumbnail = self.embed_thumbnail;
-                            item.parse_metadata = self.parse_metadata;
-                            item.output_dir = self.output_dir.to_string_lossy().to_string();
-
-                            if self.queue.add_item(item) {
-                                self.url_input.clear();
-                                self.show_toast(t("msg_added", &[("n", "1")]), false);
-                            } else {
-                                self.show_toast(t("msg_already_queued", &[]), true);
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Format & Bitrate Selection
-                ui.horizontal(|ui| {
-                    ui.label(t("format_label", &[]));
-                    for &fmt in &["mp3", "m4a", "flac", "wav"] {
-                        let label = match fmt {
-                            "mp3" => "MP3",
-                            "m4a" => "M4A (AAC)",
-                            "flac" => "FLAC",
-                            "wav" => "WAV",
-                            _ => fmt,
-                        };
-                        if ui
-                            .selectable_label(self.selected_format == fmt, label)
-                            .clicked()
-                        {
-                            self.selected_format = fmt.to_string();
-                            self.save_current_settings();
-                        }
-                    }
-
-                    if self.selected_format == "mp3" {
-                        ui.add_space(16.0);
-                        ui.label(t("quality_label", &[]));
-                        for &br in &["320", "192", "128"] {
-                            let label = format!("{} kbps", br);
-                            if ui
-                                .selectable_label(self.selected_bitrate == br, label)
-                                .clicked()
-                            {
-                                self.selected_bitrate = br.to_string();
-                                self.save_current_settings();
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Checkboxes
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut self.embed_thumbnail, t("chk_thumbnail", &[]))
-                        .changed()
-                    {
-                        self.save_current_settings();
-                    }
-                    ui.add_space(12.0);
-                    if ui
-                        .checkbox(&mut self.parse_metadata, t("chk_parse", &[]))
-                        .changed()
-                    {
-                        self.save_current_settings();
-                    }
-                });
-            });
-
+        card(ui, CARD_FILL, 8, 12.0, |ui| {
+            self.render_link_input(ui);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            self.render_download_options(ui);
+        });
         ui.add_space(10.0);
 
-        // Card 2: Queue Management Header
         let counts = self.queue.counts();
         ui.horizontal(|ui| {
             ui.heading(t("queue_title", &[]));
             ui.colored_label(
-                Color32::from_rgb(148, 163, 184),
+                MUTED,
                 t(
                     "queue_summary",
                     &[
@@ -541,488 +576,309 @@ impl MediaToMp3App {
                     ],
                 ),
             );
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(t("btn_clear_done", &[])).clicked() {
                     self.queue.clear_finished();
                 }
-                if counts.active > 0 && ui.button(t("btn_cancel_current", &[])).clicked() {
-                    self.queue.cancel_current();
-                }
             });
         });
-
         ui.add_space(6.0);
 
-        // Queue Items Scrollable List
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let items = self.queue.items.lock().unwrap().clone();
+                let items = self.queue.items();
                 if items.is_empty() {
                     ui.add_space(32.0);
                     ui.vertical_centered(|ui| {
-                        ui.colored_label(Color32::from_rgb(100, 116, 139), t("queue_empty", &[]));
+                        ui.colored_label(FAINT, t("queue_empty", &[]));
                     });
-                    return;
                 }
-
                 for item in items {
-                    render_queue_card(ui, &item, self);
+                    ui.push_id(item.id, |ui| self.render_queue_card(ui, &item));
                     ui.add_space(6.0);
                 }
             });
     }
 
-    fn render_editor_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_link_input(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(t("url_label", &[]));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let watch = &mut self.settings.clipboard_monitor;
+                if ui.checkbox(watch, t("switch_clipboard", &[])).changed() {
+                    if let Some(monitor) = &self.clipboard_monitor {
+                        monitor.set_enabled(*watch);
+                    }
+                    self.save_current_settings();
+                }
+            });
+        });
         ui.add_space(4.0);
 
-        // Top Toolbar of Editor: Pick File
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(24, 28, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(format!("📁 {}", t("ed_add_files", &[])))
-                        .clicked()
-                    {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .add_filter("Audio Files", &["mp3", "m4a", "wav", "flac", "ogg", "aac"])
-                            .pick_file()
-                        {
-                            self.load_audio_for_editor(file);
-                        }
-                    }
-
-                    if let Some(ref p) = self.editor_file {
-                        ui.colored_label(
-                            Color32::from_rgb(241, 245, 249),
-                            p.file_name().unwrap_or_default().to_string_lossy(),
-                        );
-                        if let Some(ref info) = self.audio_info {
-                            ui.colored_label(
-                                Color32::from_rgb(148, 163, 184),
-                                format!("⏱ {}", audio::format_time(info.duration, true)),
-                            );
-                        }
-                    } else {
-                        ui.colored_label(Color32::from_rgb(100, 116, 139), t("ed_empty", &[]));
-                    }
-                });
-            });
-
-        ui.add_space(10.0);
-
-        if self.audio_info.is_none() {
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(t("ed_empty", &[]));
-            });
-            return;
-        }
-
-        let total_dur = self.audio_info.as_ref().map(|i| i.duration).unwrap_or(0.0);
-
-        // Waveform Visualizer Card
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(20, 24, 33))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Waveform");
-                    ui.colored_label(Color32::from_rgb(100, 116, 139), t("ed_wave_hint", &[]));
-                });
-                ui.add_space(4.0);
-
-                let (response, painter) = ui.allocate_painter(
-                    Vec2::new(ui.available_width(), 90.0),
-                    Sense::click_and_drag(),
-                );
-                let rect = response.rect;
-
-                // Canvas background
-                painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 19, 26));
-
-                // Draw audio waveform bars
-                if !self.peaks.is_empty() {
-                    let w_step = rect.width() / self.peaks.len() as f32;
-                    for (i, &peak) in self.peaks.iter().enumerate() {
-                        let x = rect.left() + i as f32 * w_step;
-                        let bar_h = (peak * (rect.height() - 8.0)).max(2.0);
-                        let y_top = rect.center().y - bar_h / 2.0;
-                        let y_bot = rect.center().y + bar_h / 2.0;
-
-                        let time_pos = (i as f64 / self.peaks.len() as f64) * total_dur;
-                        let is_selected = time_pos >= self.clip_start && time_pos <= self.clip_end;
-
-                        let color = if is_selected {
-                            Color32::from_rgb(99, 102, 241) // Accent Indigo
-                        } else {
-                            Color32::from_rgb(51, 65, 85) // Slate
-                        };
-                        painter.line_segment(
-                            [Pos2::new(x, y_top), Pos2::new(x, y_bot)],
-                            Stroke::new(w_step.max(1.0), color),
-                        );
-                    }
+        row_from_right(ui, |ui| {
+            let add = Button::new(format!("+ {}", t("btn_add_queue", &[]))).fill(INDIGO);
+            let add_clicked = ui.add(add).clicked();
+            if ui.button(t("btn_paste", &[])).clicked() {
+                if let Ok(text) = Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                    self.url_input = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 }
-
-                // Interactive dragging / clicking on waveform
-                if response.clicked() || response.dragged() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let ratio = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
-                        let click_time = ratio * total_dur;
-
-                        // Check which marker is closer
-                        if (click_time - self.clip_start).abs() < (click_time - self.clip_end).abs()
-                        {
-                            self.clip_start = click_time.min(self.clip_end - 0.1).max(0.0);
-                            self.start_str = audio::format_time(self.clip_start, true);
-                        } else {
-                            self.clip_end = click_time.max(self.clip_start + 0.1).min(total_dur);
-                            self.end_str = audio::format_time(self.clip_end, true);
-                        }
-                    }
-                }
-
-                // Draw Start Marker (Green) & End Marker (Red)
-                let start_x =
-                    rect.left() + (self.clip_start / total_dur.max(0.001)) as f32 * rect.width();
-                let end_x =
-                    rect.left() + (self.clip_end / total_dur.max(0.001)) as f32 * rect.width();
-
-                painter.line_segment(
-                    [
-                        Pos2::new(start_x, rect.top()),
-                        Pos2::new(start_x, rect.bottom()),
-                    ],
-                    Stroke::new(2.0_f32, Color32::from_rgb(34, 197, 94)),
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(end_x, rect.top()),
-                        Pos2::new(end_x, rect.bottom()),
-                    ],
-                    Stroke::new(2.0_f32, Color32::from_rgb(239, 68, 68)),
-                );
-            });
-
-        ui.add_space(10.0);
-
-        // Trimming Inputs & Precision Controls
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(24, 28, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t("ed_start", &[]));
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut self.start_str).desired_width(70.0))
-                        .changed()
-                    {
-                        if let Ok(val) = audio::parse_time(&self.start_str) {
-                            self.clip_start = val.clamp(0.0, self.clip_end - 0.1);
-                        }
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(t("ed_end", &[]));
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut self.end_str).desired_width(70.0))
-                        .changed()
-                    {
-                        if let Ok(val) = audio::parse_time(&self.end_str) {
-                            self.clip_end = val.clamp(self.clip_start + 0.1, total_dur);
-                        }
-                    }
-
-                    ui.add_space(12.0);
-                    let len = (self.clip_end - self.clip_start).max(0.0);
-                    ui.colored_label(
-                        Color32::from_rgb(148, 163, 184),
-                        format!("Len: {}", audio::format_time(len, true)),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t("ed_select_all", &[])).clicked() {
-                            self.clip_start = 0.0;
-                            self.clip_end = total_dur;
-                            self.start_str = "0:00.0".to_string();
-                            self.end_str = audio::format_time(total_dur, true);
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Effects
-                ui.label(t("ed_effects_title", &[]));
-                ui.horizontal(|ui| {
-                    ui.label("Fade In (s):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.fade_in)
-                            .speed(0.1)
-                            .range(0.0..=10.0),
-                    );
-
-                    ui.add_space(12.0);
-                    ui.label("Fade Out (s):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.fade_out)
-                            .speed(0.1)
-                            .range(0.0..=10.0),
-                    );
-
-                    ui.add_space(12.0);
-                    ui.label("Gain (dB):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.gain_db)
-                            .speed(0.5)
-                            .range(-20.0..=20.0),
-                    );
-
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.normalize, t("ed_normalize", &[]));
-                });
-            });
-
-        ui.add_space(10.0);
-
-        // Export Controls Card
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(24, 28, 38))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t("ed_title", &[]));
-                    ui.text_edit_singleline(&mut self.export_title);
-
-                    ui.add_space(12.0);
-                    ui.label(t("ed_artist", &[]));
-                    ui.text_edit_singleline(&mut self.export_artist);
-
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.keep_cover, t("ed_keep_cover", &[]));
-                });
-
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(t("format_label", &[]));
-                    for &fmt in &["mp3", "m4a", "flac", "wav"] {
-                        if ui
-                            .selectable_label(self.export_fmt == fmt, fmt.to_uppercase())
-                            .clicked()
-                        {
-                            self.export_fmt = fmt.to_string();
-                        }
-                    }
-
-                    if self.export_fmt == "mp3" {
-                        ui.add_space(12.0);
-                        ui.label(t("quality_label", &[]));
-                        for &br in &["320", "192", "128"] {
-                            if ui
-                                .selectable_label(self.export_bitrate == br, format!("{}k", br))
-                                .clicked()
-                            {
-                                self.export_bitrate = br.to_string();
-                            }
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let export_btn = ui.add(
-                            egui::Button::new(format!("💾 {}", t("ed_export", &[])))
-                                .fill(Color32::from_rgb(34, 197, 94)),
-                        );
-
-                        if export_btn.clicked() {
-                            self.start_audio_export();
-                        }
-                    });
-                });
-
-                let progress_val = self.export_progress.lock().ok().and_then(|p| *p);
-                if let Some(pct) = progress_val {
-                    ui.add_space(8.0);
-                    ui.add(egui::ProgressBar::new(pct as f32).show_percentage());
-                }
-            });
-    }
-
-    fn start_audio_export(&mut self) {
-        let src_file = match self.editor_file {
-            Some(ref p) => p.clone(),
-            None => return,
-        };
-
-        let default_name = format!(
-            "{}_edited.{}",
-            self.export_title.replace(' ', "_"),
-            self.export_fmt
-        );
-        let save_dialog = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter(&self.export_fmt, &[&self.export_fmt])
-            .save_file();
-
-        let target_path = match save_dialog {
-            Some(p) => p,
-            None => return,
-        };
-
-        let clip = ClipSpec::new(
-            src_file.to_string_lossy().to_string(),
-            self.clip_start,
-            self.clip_end,
-        );
-        let clips = vec![clip];
-
-        let cmd = match audio::build_export_command(
-            &clips,
-            &target_path.to_string_lossy(),
-            &self.export_fmt,
-            &self.export_bitrate,
-            self.fade_in,
-            self.fade_out,
-            self.gain_db,
-            self.crossfade,
-            self.normalize,
-            &self.export_title,
-            &self.export_artist,
-            self.keep_cover,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                self.show_toast(format!("Export build error: {}", e), true);
-                return;
             }
-        };
-
-        let total_time = audio::output_duration(&clips, self.crossfade);
-        if let Ok(mut lock) = self.export_progress.lock() {
-            *lock = Some(0.0);
-        }
-        self.cancel_export_flag.store(false, Ordering::SeqCst);
-
-        let cancel_flag = self.cancel_export_flag.clone();
-        let progress_arc = self.export_progress.clone();
-        std::thread::spawn(move || {
-            let progress_cb = {
-                let p = progress_arc.clone();
-                move |pct: f64| {
-                    if let Ok(mut lock) = p.lock() {
-                        *lock = Some(pct);
-                    }
-                }
-            };
-            let _ = audio::run_export(&cmd, total_time, Some(progress_cb), Some(cancel_flag));
-            if let Ok(mut lock) = progress_arc.lock() {
-                *lock = None;
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.url_input)
+                    .hint_text(t("url_placeholder", &[]))
+                    .desired_width(ui.available_width()),
+            );
+            let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if add_clicked || entered {
+                self.add_from_input();
             }
         });
-        self.show_toast(format!("Exporting to: {}", target_path.display()), false);
+    }
+
+    fn render_download_options(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= format_picker(ui, &mut self.settings.format, &mut self.settings.bitrate);
+        });
+        ui.add_space(4.0);
+        let hint = format!("fmt_hint_{}", self.settings.format);
+        ui.add(Label::new(RichText::new(t(&hint, &[])).color(MUTED).small()).wrap());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let has_cover = audio_format(&self.settings.format).is_some_and(|f| f.cover);
+            let cover =
+                egui::Checkbox::new(&mut self.settings.embed_thumbnail, t("chk_thumbnail", &[]));
+            changed |= ui.add_enabled(has_cover, cover).changed();
+            ui.add_space(12.0);
+            changed |= ui
+                .checkbox(&mut self.settings.parse_metadata, t("chk_parse", &[]))
+                .changed();
+        });
+        if changed {
+            self.save_current_settings();
+        }
+    }
+
+    fn render_queue_card(&mut self, ui: &mut egui::Ui, item: &QueueItem) {
+        card(ui, ITEM_FILL, 6, 8.0, |ui| {
+            row_from_right(ui, |ui| {
+                self.render_queue_buttons(ui, item);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let platform = identify_platform(&item.url);
+                    let color = match platform {
+                        "YouTube" => RED,
+                        "Facebook" => BLUE,
+                        _ => MUTED,
+                    };
+                    ui.colored_label(color, format!("[{platform}]"));
+                    let title = if item.title.is_empty() {
+                        &item.url
+                    } else {
+                        &item.title
+                    };
+                    ui.add(Label::new(RichText::new(title).strong()).truncate());
+                });
+            });
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.colored_label(FAINT, format_label(item));
+                if item.status == DOWNLOADING {
+                    let fraction = (item.percent / 100.0).clamp(0.0, 1.0) as f32;
+                    ui.add(ProgressBar::new(fraction).desired_width(220.0));
+                } else if item.status == CONVERTING {
+                    ui.spinner();
+                }
+                let color = match item.status.as_str() {
+                    DONE => GREEN,
+                    ERROR => RED,
+                    CANCELLED => AMBER,
+                    _ => MUTED,
+                };
+                ui.add(Label::new(RichText::new(status_text(item)).color(color)).truncate());
+            });
+        });
+    }
+
+    fn render_queue_buttons(&mut self, ui: &mut egui::Ui, item: &QueueItem) {
+        if item.status == DONE {
+            if ui.button(format!("✂ {}", t("btn_edit", &[]))).clicked() {
+                self.open_in_editor(Path::new(&item.file_path));
+            }
+            if ui.button(format!("▶ {}", t("btn_play", &[]))).clicked()
+                && !play_audio_file(&item.file_path)
+            {
+                self.show_toast(t("file_not_found", &[]), true);
+            }
+            if ui.button(t("btn_open_folder", &[])).clicked()
+                && !open_path_in_explorer(&item.file_path)
+            {
+                self.show_toast(t("file_not_found", &[]), true);
+            }
+        } else if is_active_status(&item.status) {
+            if ui
+                .button(format!("■ {}", t("btn_cancel_current", &[])))
+                .clicked()
+            {
+                self.queue.cancel_current();
+            }
+        } else {
+            if ui.button(format!("✕ {}", t("btn_remove", &[]))).clicked() {
+                self.queue.remove(item.id);
+            }
+            if (item.status == ERROR || item.status == CANCELLED)
+                && ui.button(format!("↺ {}", t("btn_retry", &[]))).clicked()
+            {
+                self.queue.retry(item.id);
+            }
+        }
     }
 }
 
-fn render_queue_card(ui: &mut egui::Ui, item: &QueueItem, app: &mut MediaToMp3App) {
+fn card(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    radius: u8,
+    margin: f32,
+    content: impl FnOnce(&mut egui::Ui),
+) {
     egui::Frame::group(ui.style())
-        .fill(Color32::from_rgb(26, 30, 42))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(8.0)
+        .fill(fill)
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(margin)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Platform Badge
-                let (badge_txt, badge_col) =
-                    if item.url.contains("youtube.com") || item.url.contains("youtu.be") {
-                        ("YouTube", Color32::from_rgb(239, 68, 68))
-                    } else if item.url.contains("facebook.com") || item.url.contains("fb.watch") {
-                        ("Facebook", Color32::from_rgb(59, 130, 246))
-                    } else {
-                        ("Media", Color32::from_rgb(148, 163, 184))
-                    };
-
-                ui.colored_label(badge_col, format!("[{}]", badge_txt));
-
-                // Title
-                let title_display = if !item.title.is_empty() {
-                    item.title.clone()
-                } else {
-                    item.url.clone()
-                };
-                ui.strong(title_display);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Action Buttons based on status
-                    if item.status == DONE {
-                        if ui.button(format!("✂ {}", t("btn_edit", &[]))).clicked() {
-                            app.load_audio_for_editor(PathBuf::from(&item.file_path));
-                        }
-                        if ui.button(format!("▶ {}", t("btn_play", &[]))).clicked() {
-                            play_audio_file(&item.file_path);
-                        }
-                        if ui.button(t("btn_open_folder", &[])).clicked() {
-                            open_path_in_explorer(&item.file_path);
-                        }
-                    } else if item.status == ERROR || item.status == CANCELLED {
-                        if ui.button(format!("↺ {}", t("btn_retry", &[]))).clicked() {
-                            app.queue.retry(item.id);
-                        }
-                        if ui.button(format!("✕ {}", t("btn_remove", &[]))).clicked() {
-                            app.queue.remove(item.id);
-                        }
-                    } else if is_active_status(&item.status)
-                        && ui
-                            .button(format!("■ {}", t("btn_cancel_current", &[])))
-                            .clicked()
-                    {
-                        app.queue.cancel_current();
-                    }
-                });
-            });
-
-            // Status and Progress bar
-            ui.add_space(4.0);
-            if is_active_status(&item.status) {
-                ui.horizontal(|ui| {
-                    let progress = (item.percent / 100.0).clamp(0.0, 1.0) as f32;
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(ui.available_width() - 150.0)
-                            .animate(true),
-                    );
-                    let speed_mb = item.speed as f64 / (1024.0 * 1024.0);
-                    ui.colored_label(
-                        Color32::from_rgb(148, 163, 184),
-                        format!("{:.1}% · {:.1}MB/s", item.percent, speed_mb),
-                    );
-                });
-            } else if item.status == DONE {
-                ui.colored_label(
-                    Color32::from_rgb(34, 197, 94),
-                    format!("{} · {}", t("st_done", &[]), item.file_path),
-                );
-            } else if item.status == ERROR {
-                ui.colored_label(
-                    Color32::from_rgb(239, 68, 68),
-                    format!(
-                        "{} · {}",
-                        t("st_error", &[("error", &item.error)]),
-                        item.error
-                    ),
-                );
-            } else if item.status == CANCELLED {
-                ui.colored_label(Color32::from_rgb(245, 158, 11), t("st_cancelled", &[]));
-            } else {
-                ui.colored_label(Color32::from_rgb(148, 163, 184), t("st_pending", &[]));
-            }
+            ui.set_width(ui.available_width());
+            content(ui);
         });
+}
+
+/// A row that is filled from the right. The buttons come first, so they always fit, and the
+/// text takes the space that is left.
+fn row_from_right(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    // `horizontal` limits the height. On its own the inner layout would take all there is.
+    ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), content));
+}
+
+fn tool_indicator(ui: &mut egui::Ui, name: &str, found: bool, missing_hint: &str) {
+    if found {
+        ui.colored_label(GREEN, format!("● {}", t("tool_ready", &[("name", name)])));
+    } else {
+        ui.colored_label(RED, format!("● {}", t("tool_missing", &[("name", name)])))
+            .on_hover_text(t(missing_hint, &[]));
+    }
+}
+
+/// The format buttons and, for formats that have a choice, the quality buttons. Returns
+/// whether something changed.
+fn format_picker(ui: &mut egui::Ui, format: &mut String, bitrate: &mut String) -> bool {
+    let mut changed = false;
+    ui.label(t("format_label", &[]));
+    for choice in &AUDIO_FORMATS {
+        if ui
+            .selectable_label(format.as_str() == choice.key, choice.label)
+            .clicked()
+        {
+            *format = choice.key.to_string();
+            changed = true;
+        }
+    }
+    let bitrates = audio_format(format).map_or(&[][..], |format: &AudioFormat| format.bitrates);
+    if !bitrates.is_empty() {
+        ui.add_space(16.0);
+        ui.label(t("quality_label", &[]));
+    }
+    for &choice in bitrates {
+        if ui
+            .selectable_label(bitrate.as_str() == choice, format!("{choice} kbps"))
+            .clicked()
+        {
+            *bitrate = choice.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn format_label(item: &QueueItem) -> String {
+    match audio_format(&item.fmt) {
+        Some(format) if !format.bitrates.is_empty() => {
+            format!("{} {} kbps", format.label, item.bitrate)
+        }
+        Some(format) => format.label.to_string(),
+        None => item.fmt.to_uppercase(),
+    }
+}
+
+fn status_text(item: &QueueItem) -> String {
+    match item.status.as_str() {
+        DOWNLOADING if item.percent == 0.0 && item.speed == 0 => t("st_connecting", &[]),
+        DOWNLOADING => t(
+            "st_downloading",
+            &[
+                ("percent", &format!("{:.1}", item.percent)),
+                ("speed", &format_speed(item.speed)),
+                ("eta", &format_eta(item.eta)),
+            ],
+        ),
+        CONVERTING => t("st_converting", &[]),
+        DONE => format!("{} · {}", t("st_done", &[]), item.file_path),
+        ERROR => {
+            let reason = item.error.as_ref().map(|error| error.message());
+            t("err_prefix", &[("msg", &reason.unwrap_or_default())])
+        }
+        CANCELLED => t("st_cancelled", &[]),
+        _ => t("st_pending", &[]),
+    }
+}
+
+/// Bytes per second as text, "..." while unknown.
+pub fn format_speed(speed: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    match speed as f64 {
+        0.0 => "...".to_string(),
+        slow if slow < MB / 10.0 => format!("{:.0} KB/s", slow / 1024.0),
+        speed => format!("{:.1} MB/s", speed / MB),
+    }
+}
+
+/// Seconds left as minutes and seconds, "..." while unknown.
+pub fn format_eta(eta: u64) -> String {
+    if eta == 0 {
+        "...".to_string()
+    } else {
+        audio::format_time(eta as f64, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloader::DownloadError;
+
+    #[test]
+    fn test_speed_and_time_left() {
+        assert_eq!(format_speed(0), "...");
+        assert_eq!(format_speed(50 * 1024), "50 KB/s");
+        assert_eq!(format_speed(1024 * 1024 * 5 / 2), "2.5 MB/s");
+        assert_eq!(format_eta(0), "...");
+        assert_eq!(format_eta(75), "1:15");
+    }
+
+    #[test]
+    fn test_an_error_is_shown_once() {
+        let mut item = QueueItem::new("https://youtu.be/x".to_string());
+        item.status = ERROR.to_string();
+        item.error = Some(DownloadError::Failed("HTTP Error 403".to_string()));
+        assert_eq!(status_text(&item).matches("HTTP Error 403").count(), 1);
+    }
+
+    #[test]
+    fn test_quality_is_only_shown_where_it_matters() {
+        let mut item = QueueItem::new("https://youtu.be/x".to_string());
+        item.bitrate = "192".to_string();
+        assert_eq!(format_label(&item), "MP3 192 kbps");
+        item.fmt = "flac".to_string();
+        assert_eq!(format_label(&item), "FLAC");
+    }
 }
