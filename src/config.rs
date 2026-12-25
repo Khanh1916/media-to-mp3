@@ -1,3 +1,5 @@
+use crate::audio::{audio_format, is_mp3_bitrate};
+use crate::i18n::is_language;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -93,13 +95,17 @@ pub fn load_settings<P: AsRef<Path>>(path: Option<P>) -> Settings {
 
     let mut settings = Settings::default();
 
-    if let Some(val) = obj.get("download_dir").and_then(|v| v.as_str()) {
+    // A value the app cannot use, say from a hand-edited file or a folder on a drive that
+    // is gone, keeps its default. Every download would fail otherwise.
+    let text = |key: &str| obj.get(key).and_then(|v| v.as_str());
+
+    if let Some(val) = text("download_dir").filter(|dir| Path::new(dir).is_dir()) {
         settings.download_dir = val.to_string();
     }
-    if let Some(val) = obj.get("format").and_then(|v| v.as_str()) {
+    if let Some(val) = text("format").filter(|format| audio_format(format).is_some()) {
         settings.format = val.to_string();
     }
-    if let Some(val) = obj.get("bitrate").and_then(|v| v.as_str()) {
+    if let Some(val) = text("bitrate").filter(|bitrate| is_mp3_bitrate(bitrate)) {
         settings.bitrate = val.to_string();
     }
     if let Some(val) = obj.get("embed_thumbnail").and_then(|v| v.as_bool()) {
@@ -111,10 +117,10 @@ pub fn load_settings<P: AsRef<Path>>(path: Option<P>) -> Settings {
     if let Some(val) = obj.get("clipboard_monitor").and_then(|v| v.as_bool()) {
         settings.clipboard_monitor = val;
     }
-    if let Some(val) = obj.get("language").and_then(|v| v.as_str()) {
+    if let Some(val) = text("language").filter(|language| is_language(language)) {
         settings.language = val.to_string();
     }
-    if let Some(val) = obj.get("window_geometry").and_then(|v| v.as_str()) {
+    if let Some(val) = text("window_geometry") {
         settings.window_geometry = val.to_string();
     }
 
@@ -184,6 +190,39 @@ mod tests {
         assert_eq!(loaded.format, "mp3");
         assert!(loaded.embed_thumbnail);
         assert_eq!(loaded.language, "en");
+    }
+
+    #[test]
+    fn test_unusable_values_fall_back_to_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let settings = Settings {
+            download_dir: tmp.path().join("gone").to_string_lossy().into_owned(),
+            format: "ogg".to_string(),
+            bitrate: "999".to_string(),
+            language: "fr".to_string(),
+            clipboard_monitor: false,
+            ..Default::default()
+        };
+        save_settings(&settings, Some(&path)).unwrap();
+
+        let expected = Settings {
+            clipboard_monitor: false,
+            ..Default::default()
+        };
+        assert_eq!(load_settings(Some(&path)), expected);
+    }
+
+    #[test]
+    fn test_existing_download_folder_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let settings = Settings {
+            download_dir: tmp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        save_settings(&settings, Some(&path)).unwrap();
+        assert_eq!(load_settings(Some(&path)), settings);
     }
 
     #[test]

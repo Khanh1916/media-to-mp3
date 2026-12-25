@@ -1,53 +1,17 @@
+//! Finds ffmpeg and yt-dlp, and turns a video link into a tagged audio file.
+
+use crate::audio::{self, audio_format, AudioFormat};
+use crate::files::{free_path, safe_file_stem, PartialFile, WorkDir};
+use crate::i18n::t;
+use crate::process::{background_command, run_lines, Finished, ProcessError};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-pub struct AudioFormatDef {
-    pub label: &'static str,
-    pub bitrates: Option<&'static [&'static str]>,
-    pub thumbnail: bool,
-}
-
-pub static AUDIO_FORMATS: Lazy<HashMap<&'static str, AudioFormatDef>> = Lazy::new(|| {
-    let mut m = HashMap::new();
-    m.insert(
-        "mp3",
-        AudioFormatDef {
-            label: "MP3",
-            bitrates: Some(&["320", "192", "128"]),
-            thumbnail: true,
-        },
-    );
-    m.insert(
-        "m4a",
-        AudioFormatDef {
-            label: "M4A (AAC)",
-            bitrates: None,
-            thumbnail: true,
-        },
-    );
-    m.insert(
-        "wav",
-        AudioFormatDef {
-            label: "WAV",
-            bitrates: None,
-            thumbnail: false,
-        },
-    );
-    m.insert(
-        "flac",
-        AudioFormatDef {
-            label: "FLAC",
-            bitrates: None,
-            thumbnail: true,
-        },
-    );
-    m
-});
+use std::sync::atomic::AtomicBool;
 
 static NOISE_WORDS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(official|officiel|music|musical|video|audio|lyrics?|visuali[sz]er|m/?v|clip|remaster(?:ed)?|4k|8k|uhd|hd|hq|\d{3,4}p|full|vietsub|engsub|lời bài hát|loi bai hat)\b").unwrap()
@@ -61,6 +25,27 @@ static PIPE_SEP: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+[|｜]\s+").unwrap()
 static DASH_SEP: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+[-–—~]\s+").unwrap());
 
 static NON_WORD_DIGIT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\W\d_]+").unwrap());
+
+static OFFICIAL_SUFFIX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\s+Official(?:\s+Channel)?$").unwrap());
+
+static SUPPORTED_URL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)^(https?://)?([a-z0-9-]+\.)*(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|soundcloud\.com)/[^\s]+$",
+    )
+    .unwrap()
+});
+
+static HTTP_LINK: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)https?://[^\s"'<>]+"#).unwrap());
+
+/// Drops what belongs to the text around a link, as in "(see https://youtu.be/x)."
+pub fn trim_link(link: &str) -> &str {
+    let link = link.trim_end_matches([',', ';', '.']);
+    match link.strip_suffix(')') {
+        Some(inner) if !inner.contains('(') => inner,
+        _ => link,
+    }
+}
 
 pub fn is_noise(text: &str) -> bool {
     let trimmed = text.trim();
@@ -86,9 +71,7 @@ pub fn clean_uploader(uploader: Option<&str>) -> String {
         name.truncate(name.len() - 4);
         name = name.trim().to_string();
     }
-    let re_official = Regex::new(r"(?i)\s+Official(?:\s+Channel)?$").unwrap();
-    let cleaned = re_official.replace(&name, "");
-    cleaned.trim().to_string()
+    OFFICIAL_SUFFIX.replace(&name, "").trim().to_string()
 }
 
 pub fn parse_artist_title(title: &str, uploader: Option<&str>) -> (String, String) {
@@ -119,7 +102,8 @@ pub fn parse_artist_title(title: &str, uploader: Option<&str>) -> (String, Strin
         } else {
             &text
         };
-        let dash_parts: Vec<&str> = DASH_SEP.split(base_text).map(|p| p.trim()).collect();
+        // Only the first dash separates: "Artist - Song - Live" keeps "Song - Live".
+        let dash_parts: Vec<&str> = DASH_SEP.splitn(base_text, 2).map(|p| p.trim()).collect();
         if dash_parts.len() == 2 && !dash_parts[0].is_empty() && !dash_parts[1].is_empty() {
             (dash_parts[0].to_string(), dash_parts[1].to_string())
         } else {
@@ -153,112 +137,71 @@ pub fn identify_platform(url: &str) -> &'static str {
 }
 
 pub fn is_valid_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
+    SUPPORTED_URL.is_match(url.trim())
+}
+
+/// Every link in a pasted text, in order and without repeats. Links with http(s) may lead to
+/// any site yt-dlp knows, others only count when they lead to a supported one.
+pub fn extract_links(text: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let found = match HTTP_LINK.find(word) {
+            Some(link) => link.as_str().to_string(),
+            None if is_valid_url(word) => format!("https://{word}"),
+            None => continue,
+        };
+        let link = trim_link(&found);
+        if !links.iter().any(|known| known == link) {
+            links.push(link.to_string());
+        }
     }
-    let pattern = Regex::new(
-        r"(?i)^(https?://)?(www\.|m\.|web\.)?(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|soundcloud\.com)/[^\s]+$",
-    ).unwrap();
-    pattern.is_match(trimmed)
+    links
 }
 
 pub fn get_ffmpeg_path() -> Option<PathBuf> {
-    // 1. System PATH
-    if let Ok(path) = which::which("ffmpeg") {
-        return Some(path);
-    }
-
-    // 2. Next to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in &["ffmpeg.exe", "ffmpeg", "bin/ffmpeg.exe", "bin/ffmpeg"] {
-                let p = dir.join(candidate);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-
-    // 3. Local working dir check
-    for candidate in &["ffmpeg.exe", "ffmpeg", "bin/ffmpeg.exe", "bin/ffmpeg"] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-
-    // 4. Common Python installation scripts directories
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            let py_dir = PathBuf::from(&local_appdata)
-                .join("Programs")
-                .join("Python");
-            if py_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(py_dir) {
-                    for entry in entries.flatten() {
-                        let candidate = entry.path().join("Scripts").join("ffmpeg.exe");
-                        if candidate.is_file() {
-                            return Some(candidate);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    find_tool("ffmpeg")
 }
 
 pub fn get_ytdlp_path() -> Option<PathBuf> {
-    // 1. System PATH
-    if let Ok(path) = which::which("yt-dlp") {
+    find_tool("yt-dlp")
+}
+
+/// Looks on PATH, next to the app, in the working folder, then where installers put it.
+fn find_tool(name: &str) -> Option<PathBuf> {
+    if let Ok(path) = which::which(name) {
         return Some(path);
     }
 
-    // 2. Next to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in &["yt-dlp.exe", "yt-dlp", "bin/yt-dlp.exe", "bin/yt-dlp"] {
-                let p = dir.join(candidate);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    app_dir
+        .into_iter()
+        .chain(std::env::current_dir().ok())
+        .flat_map(|dir| [dir.join(&file), dir.join("bin").join(&file)])
+        .chain(installed_copies(&file))
+        .find(|path| path.is_file())
+}
 
-    // 3. Local working dir check
-    for candidate in &["yt-dlp.exe", "yt-dlp", "bin/yt-dlp.exe", "bin/yt-dlp"] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Some(p);
-        }
+/// Where winget and pip put programs. These folders are often missing on the PATH: pip only
+/// prints a warning about it, and winget's change does not reach programs already running.
+#[cfg(windows)]
+fn installed_copies(file: &str) -> Vec<PathBuf> {
+    let folder = |variable: &str| std::env::var_os(variable).map(PathBuf::from);
+    let local = folder("LOCALAPPDATA").unwrap_or_default();
+    let mut copies = vec![local.join("Microsoft/WinGet/Links").join(file)];
+    let roaming = folder("APPDATA").unwrap_or_default();
+    for pythons in [local.join("Programs/Python"), roaming.join("Python")] {
+        let versions = fs::read_dir(pythons).into_iter().flatten().flatten();
+        copies.extend(versions.map(|version| version.path().join("Scripts").join(file)));
     }
+    copies
+}
 
-    // 4. Common Python scripts directories
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            let py_dir = PathBuf::from(&local_appdata)
-                .join("Programs")
-                .join("Python");
-            if py_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(py_dir) {
-                    for entry in entries.flatten() {
-                        let candidate = entry.path().join("Scripts").join("yt-dlp.exe");
-                        if candidate.is_file() {
-                            return Some(candidate);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
+#[cfg(not(windows))]
+fn installed_copies(_file: &str) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 pub fn default_download_dir() -> PathBuf {
@@ -270,171 +213,574 @@ pub fn default_download_dir() -> PathBuf {
     dirs::download_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRequest {
+    pub url: String,
+    /// A key from `AUDIO_FORMATS`.
+    pub format: String,
+    /// MP3 quality in kbps, ignored by the other formats.
+    pub bitrate: String,
+    pub output_dir: PathBuf,
+    pub embed_thumbnail: bool,
+    /// Split "Artist - Title" out of the video title when the site names no artist.
+    pub parse_metadata: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadEvent {
+    Title(String),
+    /// Percent from 0 to 100, bytes per second, seconds left. Unknown values are 0.
+    Downloading {
+        percent: f64,
+        speed: u64,
+        eta: u64,
+    },
+    Converting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadError {
+    Cancelled,
+    FfmpegMissing,
+    YtdlpMissing,
+    /// The video is private or only shown to signed-in users.
+    Private,
+    Unavailable,
+    /// The site takes this computer for a bot, or saw too many requests from it.
+    Blocked,
+    /// Anything else, in the words of the tool that failed.
+    Failed(String),
+}
+
+impl DownloadError {
+    /// The reason in the current interface language.
+    pub fn message(&self) -> String {
+        match self {
+            DownloadError::Cancelled => t("err_cancelled", &[]),
+            DownloadError::FfmpegMissing => t("err_no_ffmpeg", &[]),
+            DownloadError::YtdlpMissing => t("err_no_ytdlp", &[]),
+            DownloadError::Private => t("err_private", &[]),
+            DownloadError::Unavailable => t("err_unavailable", &[]),
+            DownloadError::Blocked => t("err_blocked", &[]),
+            DownloadError::Failed(reason) => reason.clone(),
+        }
+    }
+}
+
+pub trait Downloader: Send + Sync {
+    /// Runs one download to its end on the calling thread and returns the saved file.
+    fn download(
+        &self,
+        request: &DownloadRequest,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(DownloadEvent),
+    ) -> Result<PathBuf, DownloadError>;
+}
+
+/// Downloads with yt-dlp and converts with ffmpeg.
+#[derive(Debug, Clone, Default)]
 pub struct MediaDownloader {
-    pub download_dir: PathBuf,
-    pub is_cancelled: Arc<AtomicBool>,
+    tools: Option<(PathBuf, PathBuf)>,
 }
 
 impl MediaDownloader {
-    pub fn new(download_dir: Option<PathBuf>) -> Self {
+    /// Looks the tools up for every download, so installing one needs no restart.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_tools(ffmpeg: PathBuf, ytdlp: PathBuf) -> Self {
         Self {
-            download_dir: download_dir.unwrap_or_else(default_download_dir),
-            is_cancelled: Arc::new(AtomicBool::new(false)),
+            tools: Some((ffmpeg, ytdlp)),
         }
     }
 
-    pub fn cancel(&self) {
-        self.is_cancelled.store(true, Ordering::SeqCst);
+    fn find_tools(&self) -> Result<(PathBuf, YtDlp), DownloadError> {
+        if let Some((ffmpeg, ytdlp)) = &self.tools {
+            return Ok((ffmpeg.clone(), YtDlp::program(ytdlp.clone())));
+        }
+        let ffmpeg = get_ffmpeg_path().ok_or(DownloadError::FfmpegMissing)?;
+        let ytdlp = YtDlp::find().ok_or(DownloadError::YtdlpMissing)?;
+        Ok((ffmpeg, ytdlp))
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn download_audio<P, F, E>(
+impl Downloader for MediaDownloader {
+    fn download(
         &self,
-        url: &str,
-        fmt: &str,
-        bitrate: &str,
-        output_dir: Option<&Path>,
-        embed_thumbnail: bool,
-        parse_metadata: bool,
-        progress_callback: P,
-        finished_callback: F,
-        error_callback: E,
-    ) where
-        P: Fn(&str, f64, u64, u64) + Send + 'static, // status, percent, speed, eta
-        F: Fn(String) + Send + 'static,              // final path
-        E: Fn(String) + Send + 'static,              // error message
-    {
-        self.is_cancelled.store(false, Ordering::SeqCst);
-        let ffmpeg = match get_ffmpeg_path() {
-            Some(p) => p,
-            None => {
-                error_callback("FFmpeg not found".to_string());
-                return;
+        request: &DownloadRequest,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(DownloadEvent),
+    ) -> Result<PathBuf, DownloadError> {
+        let format = audio_format(&request.format)
+            .ok_or_else(|| DownloadError::Failed(format!("format: {}", request.format)))?;
+        let (ffmpeg, ytdlp) = self.find_tools()?;
+        prepare_output_dir(&request.output_dir)
+            .map_err(|e| DownloadError::Failed(format!("{}: {e}", request.output_dir.display())))?;
+
+        // Everything happens in a private folder. Nothing shows up in the user's folder
+        // until the finished file does, whatever goes wrong before that.
+        let work = WorkDir::new().map_err(|e| DownloadError::Failed(e.to_string()))?;
+        let fetched = fetch(&ytdlp, &ffmpeg, request, format, &work, cancel, on_event)?;
+        on_event(DownloadEvent::Converting);
+
+        let partial = PartialFile::new(&request.output_dir, format.key);
+        convert(&ffmpeg, &fetched, request, format, cancel, partial.path())?;
+
+        let stem = safe_file_stem(&fetched.info.title);
+        let target = free_path(&request.output_dir, &stem, format.key);
+        partial
+            .save_as(&target)
+            .map_err(|e| DownloadError::Failed(format!("{}: {e}", target.display())))?;
+        Ok(target)
+    }
+}
+
+/// Creates the folder and proves that files can be written there, before a long download.
+fn prepare_output_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let probe = PartialFile::new(dir, "tmp");
+    fs::write(probe.path(), b"")
+}
+
+/// How to start yt-dlp: its own program, or the Python module when only that is installed.
+struct YtDlp {
+    program: PathBuf,
+    args: &'static [&'static str],
+}
+
+impl YtDlp {
+    fn program(program: PathBuf) -> Self {
+        Self { program, args: &[] }
+    }
+
+    fn find() -> Option<Self> {
+        get_ytdlp_path().map(Self::program).or_else(|| {
+            ["python3", "python"]
+                .iter()
+                .find_map(|name| which::which(name).ok())
+                .map(|program| Self {
+                    program,
+                    args: &["-m", "yt_dlp"],
+                })
+        })
+    }
+}
+
+/// What the site says about the video. Missing details are empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SourceInfo {
+    title: String,
+    uploader: String,
+    track: String,
+    artist: String,
+}
+
+impl SourceInfo {
+    fn from_json(json: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(json).ok()?;
+        let text = |key: &str| match &value[key] {
+            Value::String(text) => text.trim().to_string(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => String::new(),
+        };
+        let first_of = |a: &str, b: &str| {
+            let text_a = text(a);
+            if text_a.is_empty() {
+                text(b)
+            } else {
+                text_a
             }
         };
+        Some(Self {
+            title: text("title"),
+            uploader: first_of("uploader", "channel"),
+            track: text("track"),
+            artist: first_of("artists", "artist"),
+        })
+    }
 
-        let target_dir = output_dir.unwrap_or(&self.download_dir);
-        let out_template = target_dir.join("%(title)s.%(ext)s");
-
-        // Prefer yt-dlp executable, fallback to python -m yt_dlp
-        let (prog, mut args) = if let Some(ytdlp) = get_ytdlp_path() {
-            (ytdlp.to_string_lossy().to_string(), Vec::new())
-        } else {
-            (
-                "python".to_string(),
-                vec!["-m".to_string(), "yt_dlp".to_string()],
-            )
-        };
-
-        args.push("--extract-audio".to_string());
-        args.push("--audio-format".to_string());
-        args.push(fmt.to_string());
-
-        if fmt == "mp3" {
-            args.push("--audio-quality".to_string());
-            args.push(format!("{}k", bitrate));
+    /// The artist and title tags of the finished file.
+    fn tags(&self, parse_title: bool) -> (String, String) {
+        if parse_title && self.track.is_empty() && self.artist.is_empty() {
+            return parse_artist_title(&self.title, Some(&self.uploader));
         }
+        let pick = |a: &String, b: &String| if a.is_empty() { b } else { a }.clone();
+        (
+            pick(&self.artist, &self.uploader),
+            pick(&self.track, &self.title),
+        )
+    }
+}
 
-        args.push("--ffmpeg-location".to_string());
-        args.push(ffmpeg.to_string_lossy().to_string());
+#[derive(Debug)]
+struct Fetched {
+    info: SourceInfo,
+    audio: PathBuf,
+    cover: Option<PathBuf>,
+}
 
-        args.push("-o".to_string());
-        args.push(out_template.to_string_lossy().to_string());
+const PROGRESS_MARK: &str = "M2M-PROGRESS|";
+const INFO_MARK: &str = "M2M-INFO|";
+const FILE_MARK: &str = "M2M-FILE|";
 
-        if embed_thumbnail && fmt != "wav" {
-            args.push("--embed-thumbnail".to_string());
-        }
+#[derive(Debug, PartialEq)]
+enum OutputLine {
+    Info(SourceInfo),
+    Progress { percent: f64, speed: u64, eta: u64 },
+    File(PathBuf),
+}
 
-        if parse_metadata {
-            args.push("--add-metadata".to_string());
-        }
+fn parse_output_line(line: &str) -> Option<OutputLine> {
+    if let Some(json) = line.strip_prefix(INFO_MARK) {
+        return SourceInfo::from_json(json).map(OutputLine::Info);
+    }
+    if let Some(path) = line.strip_prefix(FILE_MARK) {
+        return Some(OutputLine::File(PathBuf::from(path)));
+    }
 
-        args.push("--newline".to_string());
-        args.push(url.to_string());
+    let mut fields = line.strip_prefix(PROGRESS_MARK)?.split('|');
+    let finished = fields.next() == Some("finished");
+    // yt-dlp prints "NA" for what it does not know.
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|field| field.trim().parse::<f64>().ok())
+            .filter(|number| number.is_finite() && *number > 0.0)
+    };
+    let downloaded = number().unwrap_or(0.0);
+    let (exact_total, estimated_total) = (number(), number());
+    let speed = number().unwrap_or(0.0) as u64;
+    let eta = number().unwrap_or(0.0) as u64;
+    let percent = match exact_total.or(estimated_total) {
+        _ if finished => 100.0,
+        Some(total) => (downloaded / total * 100.0).min(100.0),
+        None => 0.0,
+    };
+    Some(OutputLine::Progress {
+        percent,
+        speed,
+        eta,
+    })
+}
 
-        let mut child = match Command::new(&prog)
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                error_callback(format!("Failed to run yt-dlp: {}", e));
-                return;
-            }
-        };
+fn fetch_args(
+    request: &DownloadRequest,
+    format: &AudioFormat,
+    ffmpeg: &Path,
+    work: &Path,
+    js_runtimes: bool,
+) -> Vec<OsString> {
+    let progress = format!(
+        "download:{PROGRESS_MARK}%(progress.status)s|%(progress.downloaded_bytes)s\
+         |%(progress.total_bytes)s|%(progress.total_bytes_estimate)s\
+         |%(progress.speed)s|%(progress.eta)s"
+    );
+    let info = format!("before_dl:{INFO_MARK}%(.{{title,uploader,channel,track,artist,artists}})j");
+    let file = format!("after_move:{FILE_MARK}%(filepath)s");
 
-        use std::io::{BufRead, BufReader};
-        let stdout = child.stdout.take().expect("stdout");
-        let reader = BufReader::new(stdout);
-
-        let dl_re = Regex::new(r"\[download\]\s+(\d+(?:\.\d+)?)%").unwrap();
-        let mut final_path = String::new();
-
-        for line in reader.lines().map_while(Result::ok) {
-            if self.is_cancelled.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                error_callback("cancelled".to_string());
-                return;
-            }
-
-            if line.contains("[ExtractAudio]") || line.contains("[FixupM4a]") {
-                progress_callback("converting", 100.0, 0, 0);
-            } else if let Some(caps) = dl_re.captures(&line) {
-                if let Ok(pct) = caps[1].parse::<f64>() {
-                    progress_callback("downloading", pct, 1024 * 512, 5);
-                }
-            }
-
-            // Capture final destination file path
-            if let Some(dest) = line.split("Destination:").nth(1) {
-                let p = dest.trim().to_string();
-                if !p.is_empty() {
-                    final_path = p;
-                }
-            } else if line.contains("has already been downloaded") {
-                if let Some(rest) = line.strip_prefix("[download]") {
-                    if let Some(idx) = rest.find("has already been downloaded") {
-                        let p = rest[..idx].trim().to_string();
-                        if !p.is_empty() {
-                            final_path = p;
-                        }
-                    }
-                }
-            }
-        }
-
-        let status = child.wait();
-        match status {
-            Ok(s) if s.success() => {
-                let final_buf = PathBuf::from(&final_path);
-                let resolved = if final_buf.is_file() {
-                    final_path
-                } else {
-                    let candidate = final_buf.with_extension(fmt);
-                    if candidate.is_file() {
-                        candidate.to_string_lossy().to_string()
-                    } else {
-                        final_path
-                    }
-                };
-                finished_callback(resolved);
-            }
-            Ok(s) => {
-                error_callback(format!("yt-dlp exited with code {:?}", s.code()));
-            }
-            Err(e) => {
-                error_callback(e.to_string());
-            }
+    let mut args: Vec<OsString> = [
+        // Without this, yt-dlp writes in the system code page and accents get lost.
+        "--encoding",
+        "utf-8",
+        // A link from inside a playlist, or to one, still means one song.
+        "--no-playlist",
+        "--playlist-items",
+        "1",
+        "--no-download-archive",
+        "--embed-metadata",
+        "--newline",
+        "--no-quiet",
+        "--progress",
+        "--progress-template",
+        &progress,
+        "--print",
+        &info,
+        "--print",
+        &file,
+        "-f",
+        format.ytdlp_source,
+        "-o",
+        "audio.%(ext)s",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    args.extend(["-P".into(), work.into()]);
+    args.extend(["--ffmpeg-location".into(), ffmpeg.into()]);
+    if request.embed_thumbnail && format.cover {
+        args.extend(["--write-thumbnail", "-o", "thumbnail:cover.%(ext)s"].map(OsString::from));
+    }
+    if js_runtimes {
+        // yt-dlp only turns on deno by itself. Without any runtime, YouTube hides formats.
+        for runtime in ["node", "quickjs", "bun"] {
+            args.extend(["--js-runtimes", runtime].map(OsString::from));
         }
     }
+    // Nothing after "--" is read as an option, whatever the link looks like.
+    args.extend(["--".into(), request.url.as_str().into()]);
+    args
+}
+
+fn fetch(
+    ytdlp: &YtDlp,
+    ffmpeg: &Path,
+    request: &DownloadRequest,
+    format: &AudioFormat,
+    work: &WorkDir,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(DownloadEvent),
+) -> Result<Fetched, DownloadError> {
+    let mut info = SourceInfo::default();
+    let mut audio = None;
+    let mut run = |js_runtimes: bool| {
+        let args = fetch_args(request, format, ffmpeg, work.path(), js_runtimes);
+        let mut command = background_command(&ytdlp.program);
+        command.args(ytdlp.args).args(args);
+        run_lines(&mut command, cancel, |line| match parse_output_line(line) {
+            Some(OutputLine::Info(found)) => {
+                on_event(DownloadEvent::Title(found.title.clone()));
+                info = found;
+            }
+            Some(OutputLine::Progress {
+                percent,
+                speed,
+                eta,
+            }) => on_event(DownloadEvent::Downloading {
+                percent,
+                speed,
+                eta,
+            }),
+            Some(OutputLine::File(path)) => audio = Some(path),
+            None => {}
+        })
+    };
+
+    let mut finished = run(true).map_err(ytdlp_start_error)?;
+    let too_old = |line: &String| line.contains("no such option: --js-runtimes");
+    if !finished.status.success() && finished.stderr.iter().any(too_old) {
+        finished = run(false).map_err(ytdlp_start_error)?;
+    }
+
+    match audio.filter(|path: &PathBuf| path.is_file()) {
+        Some(audio) if finished.status.success() => Ok(Fetched {
+            info,
+            audio,
+            cover: find_cover(work.path()),
+        }),
+        _ => Err(ytdlp_error(&finished)),
+    }
+}
+
+fn find_cover(work: &Path) -> Option<PathBuf> {
+    fs::read_dir(work)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_stem().is_some_and(|stem| stem == "cover"))
+}
+
+fn ytdlp_start_error(error: ProcessError) -> DownloadError {
+    match error {
+        ProcessError::Cancelled => DownloadError::Cancelled,
+        ProcessError::Start(e) if e.kind() == io::ErrorKind::NotFound => {
+            DownloadError::YtdlpMissing
+        }
+        other => DownloadError::Failed(format!("yt-dlp: {other}")),
+    }
+}
+
+fn ytdlp_error(finished: &Finished) -> DownloadError {
+    /// What the `python` placeholder of the Microsoft Store returns when it is not installed.
+    const NO_PYTHON: i32 = 9009;
+    let lines = &finished.stderr;
+    if finished.status.code() == Some(NO_PYTHON)
+        || lines.iter().any(|l| l.contains("No module named yt_dlp"))
+    {
+        return DownloadError::YtdlpMissing;
+    }
+
+    // Warnings can follow the error, so take the error itself rather than the last line.
+    let Some(error) = lines.iter().find_map(|line| line.strip_prefix("ERROR:")) else {
+        return DownloadError::Failed(finished.reason("yt-dlp"));
+    };
+    explain(error)
+}
+
+/// Turns the words of yt-dlp, or of the site it quotes, into a reason of our own.
+fn explain(error: &str) -> DownloadError {
+    let mentions = |words: &[&str]| words.iter().any(|word| error.contains(word));
+    // First, because YouTube words these like a video that needs an account or is gone.
+    if mentions(&["not a bot", "captcha", "rate-limited", "Too Many Requests"]) {
+        DownloadError::Blocked
+    } else if mentions(&[
+        "Private video",
+        "Sign in",
+        "members-only",
+        "registered users",
+        "--cookies",
+    ]) {
+        DownloadError::Private
+    } else if mentions(&["Video unavailable", "This video is unavailable"])
+        && !mentions(&["in your country"])
+    {
+        DownloadError::Unavailable
+    } else {
+        let reason = error.split("; please report this issue").next();
+        DownloadError::Failed(shorten(reason.unwrap_or(error).trim(), 300))
+    }
+}
+
+fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut short: String = text.chars().take(limit - 1).collect();
+    short.push('…');
+    short
+}
+
+/// Encodes the downloaded stream, or copies it when it already has the wanted codec, and adds
+/// tags and cover in the same pass.
+fn convert(
+    ffmpeg: &Path,
+    fetched: &Fetched,
+    request: &DownloadRequest,
+    format: &AudioFormat,
+    cancel: &AtomicBool,
+    output: &Path,
+) -> Result<(), DownloadError> {
+    let copy = format.copied_codec.is_some_and(|codec| {
+        audio::probe_with(ffmpeg, &fetched.audio).is_ok_and(|found| found.codec == codec)
+    });
+    let tags = fetched.info.tags(request.parse_metadata);
+    let run = |cover: Option<&Path>| {
+        let mut command = background_command(ffmpeg);
+        command.args(convert_args(
+            &fetched.audio,
+            cover,
+            format,
+            &request.bitrate,
+            copy,
+            &tags,
+            output,
+        ));
+        run_lines(&mut command, cancel, |_| {}).map_err(|error| match error {
+            ProcessError::Cancelled => DownloadError::Cancelled,
+            other => DownloadError::Failed(format!("ffmpeg: {other}")),
+        })
+    };
+
+    let mut finished = run(fetched.cover.as_deref())?;
+    if !finished.status.success() && fetched.cover.is_some() {
+        // A picture that ffmpeg cannot read is no reason to lose the song.
+        finished = run(None)?;
+    }
+    if finished.status.success() {
+        Ok(())
+    } else {
+        Err(DownloadError::Failed(finished.reason("ffmpeg")))
+    }
+}
+
+fn convert_args(
+    source: &Path,
+    cover: Option<&Path>,
+    format: &AudioFormat,
+    bitrate: &str,
+    copy: bool,
+    (artist, title): &(String, String),
+    output: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-hide_banner", "-v", "error", "-nostdin", "-y", "-i"]
+        .map(OsString::from)
+        .to_vec();
+    args.push(source.into());
+    if let Some(cover) = cover {
+        args.extend(["-i".into(), cover.into()]);
+        // Square JPEG, 600x600: small, and every player can show it. Moving pictures are cut
+        // to their first frame in the filter. `-frames:v 1` would end the song with it.
+        args.extend(
+            [
+                "-filter_complex",
+                "[1:v:0]trim=end_frame=1,crop='min(iw,ih)':'min(iw,ih)',scale=600:600[cover]",
+                "-map",
+                "0:a:0",
+                "-map",
+                "[cover]",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "3",
+            ]
+            .map(OsString::from),
+        );
+        args.extend(audio::COVER_ARGS.map(OsString::from));
+    } else {
+        args.extend(["-map", "0:a:0"].map(OsString::from));
+    }
+
+    if copy {
+        args.extend(["-c:a", "copy"].map(OsString::from));
+    } else {
+        args.extend(format.encoder_args(bitrate).into_iter().map(OsString::from));
+    }
+    args.extend(
+        format
+            .tag_args(title, artist)
+            .into_iter()
+            .map(OsString::from),
+    );
+    args.push(output.into());
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_errors_are_explained_from_the_words_of_the_site() {
+        let cases = [
+            ("Video unavailable", DownloadError::Unavailable),
+            ("This video is unavailable", DownloadError::Unavailable),
+            (
+                "Video unavailable. This video has been removed by the uploader",
+                DownloadError::Unavailable,
+            ),
+            (
+                "Private video. Sign in if you've been granted access to this video",
+                DownloadError::Private,
+            ),
+            (
+                "Join this channel to get access to members-only content like this video",
+                DownloadError::Private,
+            ),
+            (
+                "This video is only available for registered users. Use --cookies",
+                DownloadError::Private,
+            ),
+            (
+                "Sign in to confirm you’re not a bot. Use --cookies",
+                DownloadError::Blocked,
+            ),
+            (
+                "Error. YouTube is requiring a captcha challenge before playback",
+                DownloadError::Blocked,
+            ),
+        ];
+        for (words, expected) in cases {
+            assert_eq!(explain(&format!("[youtube] x: {words}")), expected);
+        }
+
+        // The video is there, so only the site's own words are true.
+        let country = "[youtube] x: Video unavailable. This video contains content from SME, \
+                       who has blocked it in your country on copyright grounds";
+        assert_eq!(explain(country), DownloadError::Failed(country.to_string()));
+    }
 
     #[test]
     fn test_parse_artist_title() {
@@ -473,5 +819,153 @@ mod tests {
             identify_platform("https://tiktok.com/@user/video/123"),
             "TikTok"
         );
+    }
+
+    #[test]
+    fn test_only_the_first_dash_separates_the_artist() {
+        let tags = |title: &str| parse_artist_title(title, Some("Channel"));
+        let expected = ("Artist".to_string(), "Song - Live 2024".to_string());
+        assert_eq!(tags("Artist - Song - Live 2024"), expected);
+        // Dashes inside a word or a name separate nothing.
+        let expected = ("Channel".to_string(), "Anti-Hero".to_string());
+        assert_eq!(tags("Anti-Hero"), expected);
+    }
+
+    fn info(title: &str, uploader: &str, track: &str, artist: &str) -> SourceInfo {
+        SourceInfo {
+            title: title.to_string(),
+            uploader: uploader.to_string(),
+            track: track.to_string(),
+            artist: artist.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_tags_prefer_what_the_site_knows() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let video = info("Đen - Trốn Tìm (Official MV)", "Đen Vâu Official", "", "");
+        assert_eq!(video.tags(true), pair("Đen", "Trốn Tìm"));
+        assert_eq!(
+            video.tags(false),
+            pair("Đen Vâu Official", "Đen - Trốn Tìm (Official MV)")
+        );
+
+        let song = info("Đen - Trốn Tìm", "Đen - Topic", "Trốn Tìm", "Đen, MTV Band");
+        assert_eq!(song.tags(true), pair("Đen, MTV Band", "Trốn Tìm"));
+        assert_eq!(song.tags(false), pair("Đen, MTV Band", "Trốn Tìm"));
+        let only_track = info("Whatever - Title", "Channel", "Track", "");
+        assert_eq!(only_track.tags(true), pair("Channel", "Track"));
+    }
+
+    #[test]
+    fn test_source_info_reads_every_shape_of_artist() {
+        let read = |json: &str| SourceInfo::from_json(json).unwrap();
+        // Missing details are left out by yt-dlp, or null.
+        assert_eq!(
+            read(r#"{"title": " S\u01a1n ", "channel": "C", "uploader": null}"#),
+            info("Sơn", "C", "", "")
+        );
+        assert_eq!(
+            read(r#"{"artists": ["A", "B"], "artist": "X"}"#).artist,
+            "A, B"
+        );
+        assert_eq!(read(r#"{"artists": [], "artist": "X"}"#).artist, "X");
+        assert_eq!(SourceInfo::from_json("not json"), None);
+    }
+
+    #[test]
+    fn test_progress_lines() {
+        let progress = |percent: f64, speed: u64, eta: u64| {
+            Some(OutputLine::Progress {
+                percent,
+                speed,
+                eta,
+            })
+        };
+        let parse = |fields: &str| parse_output_line(&format!("{PROGRESS_MARK}{fields}"));
+        assert_eq!(
+            parse("downloading|250|1000|NA|2048.7|3"),
+            progress(25.0, 2048, 3)
+        );
+        assert_eq!(
+            parse("downloading|250|NA|500.0|NA|NA"),
+            progress(50.0, 0, 0)
+        );
+        // An estimate can be too low, and a live stream has no total at all.
+        assert_eq!(parse("downloading|900|NA|500|NA|NA"), progress(100.0, 0, 0));
+        assert_eq!(parse("downloading|900|NA|NA|NA|NA"), progress(0.0, 0, 0));
+        assert_eq!(parse("downloading|nan|inf|-5|x"), progress(0.0, 0, 0));
+        assert_eq!(parse("finished|900|NA|NA|NA|NA"), progress(100.0, 0, 0));
+        assert_eq!(parse_output_line("[download] 12% of 3.4MiB"), None);
+        assert_eq!(parse_output_line("M2M-INFO|{broken"), None);
+    }
+
+    #[test]
+    fn test_one_link_is_one_song_and_never_an_option() {
+        let request = DownloadRequest {
+            url: "--exec=calc".to_string(),
+            format: "mp3".to_string(),
+            bitrate: "320".to_string(),
+            output_dir: PathBuf::from("music"),
+            embed_thumbnail: true,
+            parse_metadata: true,
+        };
+        let args_of = |request: &DownloadRequest, js_runtimes: bool| -> Vec<String> {
+            let format = audio_format(&request.format).unwrap();
+            fetch_args(
+                request,
+                format,
+                Path::new("ff mpeg"),
+                Path::new("work"),
+                js_runtimes,
+            )
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
+        };
+        let args = args_of(&request, true);
+        assert_eq!(args[args.len() - 2..], ["--", "--exec=calc"]);
+        for option in ["--no-playlist", "--write-thumbnail", "--js-runtimes"] {
+            assert!(args.iter().any(|arg| arg == option), "{option}");
+        }
+        assert!(!args_of(&request, false).contains(&"--js-runtimes".to_string()));
+        // WAV files hold no picture.
+        let wav = DownloadRequest {
+            format: "wav".to_string(),
+            ..request
+        };
+        assert!(!args_of(&wav, true).contains(&"--write-thumbnail".to_string()));
+    }
+
+    #[test]
+    fn test_the_cover_never_ends_the_song() {
+        let args: Vec<String> = convert_args(
+            Path::new("audio.webm"),
+            Some(Path::new("cover.webp")),
+            &audio::AUDIO_FORMATS[0],
+            "320",
+            false,
+            &("Artist".to_string(), "Title".to_string()),
+            Path::new("out.mp3"),
+        )
+        .into_iter()
+        .map(|arg| arg.into_string().unwrap())
+        .collect();
+        // Both make ffmpeg stop everything after the single frame of the picture.
+        assert!(!args.iter().any(|arg| arg.starts_with("-frames")));
+        assert!(!args.contains(&"-shortest".to_string()));
+    }
+
+    #[test]
+    fn test_text_around_a_link_is_dropped() {
+        for text in [
+            "(https://vimeo.com/5)",
+            "xem https://vimeo.com/5; hay",
+            "\"https://vimeo.com/5\"",
+        ] {
+            assert_eq!(extract_links(text), ["https://vimeo.com/5"], "{text}");
+        }
+        let with_brackets = "https://example.com/watch_(live)";
+        assert_eq!(extract_links(with_brackets), [with_brackets]);
     }
 }

@@ -1,8 +1,9 @@
-use media_to_mp3::audio::{self, ClipSpec};
-use media_to_mp3::clipboard::extract_supported_url;
+use media_to_mp3::audio::{self, ClipSpec, ExportOptions};
+use media_to_mp3::clipboard::extract_supported_urls;
 use media_to_mp3::config::{load_settings, save_settings, Settings};
-use media_to_mp3::downloader::parse_artist_title;
+use media_to_mp3::downloader::{extract_links, parse_artist_title};
 use media_to_mp3::i18n::{self, t};
+use std::path::Path;
 
 #[test]
 fn test_config_lifecycle() {
@@ -84,6 +85,11 @@ fn test_downloader_parser_comprehensive() {
             ("Ed Sheeran", "Shape of You"),
         ),
         ("Song Name", Some("Artist - Topic"), ("Artist", "Song Name")),
+        (
+            "Artist - Song - Live 2024",
+            None,
+            ("Artist", "Song - Live 2024"),
+        ),
     ];
 
     for (input, uploader, (expected_artist, expected_track)) in cases {
@@ -116,24 +122,25 @@ fn test_audio_export_command_builder() {
         ClipSpec::new("a.mp3", 5.0, 15.0),
         ClipSpec::new("b.m4a", 0.0, 20.0),
     ];
-    let cmd = audio::build_export_command(
-        &clips,
-        "out.mp3",
-        "mp3",
-        "320",
-        1.0,
-        2.0,
-        -3.0,
-        1.5,
-        true,
-        "Test Title",
-        "Test Artist",
-        true,
-    )
-    .unwrap();
+    let options = ExportOptions {
+        fade_in: 1.0,
+        fade_out: 2.0,
+        gain_db: -3.0,
+        crossfade: 1.5,
+        normalize: true,
+        title: "Test Title".to_string(),
+        artist: "Test Artist".to_string(),
+        keep_cover: true,
+        ..Default::default()
+    };
+    let args = audio::build_export_args(&clips, Path::new("out.mp3"), &options).unwrap();
+    assert_eq!(args.last().unwrap(), "out.mp3");
 
-    let cmd_str = cmd.join(" ");
-    assert!(cmd_str.contains("out.mp3"));
+    let cmd_str = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(cmd_str.contains("-filter_complex"));
     assert!(cmd_str.contains("acrossfade=d=1.500"));
     assert!(cmd_str.contains("loudnorm"));
@@ -145,9 +152,27 @@ fn test_audio_export_command_builder() {
 #[test]
 fn test_clipboard_detection() {
     let sample = "Check https://www.youtube.com/watch?v=dQw4w9WgXcQ now";
-    let res = extract_supported_url(sample);
-    assert!(res.is_some());
-    let (url, platform) = res.unwrap();
-    assert_eq!(platform, "YouTube");
-    assert!(url.contains("youtube.com/watch?v=dQw4w9WgXcQ"));
+    let found = extract_supported_urls(sample);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, "YouTube");
+    assert_eq!(found[0].0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+}
+
+#[test]
+fn test_every_pasted_link_is_found_once() {
+    let pasted = "Nghe thử https://youtu.be/one, https://www.youtube.com/watch?v=two&list=PL1\r\n\
+                  <https://fb.watch/three> youtube.com/shorts/four; https://youtu.be/one \
+                  ghi chú example.com/x https://vimeo.com/5.";
+    assert_eq!(
+        extract_links(pasted),
+        [
+            "https://youtu.be/one",
+            "https://www.youtube.com/watch?v=two&list=PL1",
+            "https://fb.watch/three",
+            "https://youtube.com/shorts/four",
+            "https://vimeo.com/5",
+        ]
+    );
+    assert!(extract_links("không có link nào -o --exec").is_empty());
+    assert!(extract_links("").is_empty());
 }

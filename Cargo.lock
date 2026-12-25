@@ -1757,6 +1757,7 @@ dependencies = [
  "dirs",
  "eframe",
  "indicatif",
+ "libc",
  "once_cell",
  "regex",
  "rfd",
@@ -1764,6 +1765,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "which",
+ "windows-sys 0.61.2",
  "winit",
  "winres",
 ]

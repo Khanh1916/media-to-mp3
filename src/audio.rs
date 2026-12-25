@@ -1,25 +1,130 @@
+//! The audio engine on top of ffmpeg: formats, probing, waveforms, cutting and joining.
+
 use crate::downloader::get_ffmpeg_path;
+use crate::files::{same_file, PartialFile};
+use crate::i18n::t;
+use crate::process::{background_command, run_capture, run_lines, ProcessError};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+/// What CDs use. Old stereos and car units play it, 48 kHz is not a given there.
 pub const SAMPLE_RATE: u32 = 44100;
 
-pub static EXPORT_CODECS: Lazy<HashMap<&'static str, Vec<&'static str>>> = Lazy::new(|| {
-    let mut m = HashMap::new();
-    m.insert("mp3", vec!["-c:a", "libmp3lame"]);
-    m.insert("m4a", vec!["-c:a", "aac"]);
-    m.insert("wav", vec!["-c:a", "pcm_s16le"]);
-    m.insert("flac", vec!["-c:a", "flac", "-sample_fmt", "s16"]);
-    m
-});
+/// Shorter selections are not worth a file, and some encoders fail on them.
+pub const MIN_CLIP_SECONDS: f64 = 0.1;
 
-pub static COVER_FORMATS: &[&str] = &["mp3", "m4a", "flac"];
+/// Windows loads a preview into memory as a whole, so an hour-long mix is cut here.
+const MAX_PREVIEW_SECONDS: f64 = 600.0;
+
+/// Marks the picture as front cover, otherwise some players ignore it.
+pub const COVER_ARGS: [&str; 6] = [
+    "-disposition:v:0",
+    "attached_pic",
+    "-metadata:s:v",
+    "title=Album cover",
+    "-metadata:s:v",
+    "comment=Cover (front)",
+];
+
+pub struct AudioFormat {
+    /// Also the file extension.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// Qualities in kbps, best first. Empty for formats with a fixed quality.
+    pub bitrates: &'static [&'static str],
+    /// Whether the file can hold cover art.
+    pub cover: bool,
+    encoder: &'static [&'static str],
+    /// Which stream yt-dlp should pick.
+    pub ytdlp_source: &'static str,
+    /// A download with this codec is repackaged as it is instead of being encoded again.
+    pub copied_codec: Option<&'static str>,
+}
+
+/// The formats that speakers, car stereos and phones commonly play.
+pub static AUDIO_FORMATS: [AudioFormat; 4] = [
+    AudioFormat {
+        key: "mp3",
+        label: "MP3",
+        bitrates: &["320", "192", "128"],
+        cover: true,
+        encoder: &["-c:a", "libmp3lame"],
+        ytdlp_source: "bestaudio/best",
+        copied_codec: Some("mp3"),
+    },
+    AudioFormat {
+        key: "m4a",
+        label: "M4A (AAC)",
+        bitrates: &[],
+        cover: true,
+        encoder: &["-c:a", "aac", "-b:a", "256k"],
+        // The site's own AAC stream, so nothing is compressed a second time.
+        ytdlp_source: "bestaudio[ext=m4a]/bestaudio/best",
+        copied_codec: Some("aac"),
+    },
+    AudioFormat {
+        key: "flac",
+        label: "FLAC",
+        bitrates: &[],
+        cover: true,
+        encoder: &["-c:a", "flac", "-sample_fmt", "s16"],
+        ytdlp_source: "bestaudio/best",
+        copied_codec: None,
+    },
+    AudioFormat {
+        key: "wav",
+        label: "WAV",
+        bitrates: &[],
+        cover: false,
+        encoder: &["-c:a", "pcm_s16le"],
+        ytdlp_source: "bestaudio/best",
+        copied_codec: None,
+    },
+];
+
+pub fn audio_format(key: &str) -> Option<&'static AudioFormat> {
+    AUDIO_FORMATS.iter().find(|format| format.key == key)
+}
+
+pub fn is_mp3_bitrate(bitrate: &str) -> bool {
+    AUDIO_FORMATS[0].bitrates.contains(&bitrate)
+}
+
+impl AudioFormat {
+    pub fn encoder_args(&self, bitrate: &str) -> Vec<String> {
+        let mut args: Vec<String> = self.encoder.iter().map(|arg| arg.to_string()).collect();
+        if !self.bitrates.is_empty() {
+            args.extend(["-b:a".to_string(), format!("{bitrate}k")]);
+        }
+        args.extend(["-ar".to_string(), SAMPLE_RATE.to_string()]);
+        args
+    }
+
+    /// Title and artist, left alone when empty.
+    pub fn tag_args(&self, title: &str, artist: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.key == "mp3" {
+            // Car stereos often cannot read ID3v2.4, which ffmpeg writes by default.
+            args.extend(["-id3v2_version", "3", "-write_id3v1", "1"].map(String::from));
+        }
+        for (key, value) in [("title", title), ("artist", artist)] {
+            if !value.is_empty() {
+                args.extend(["-metadata".to_string(), format!("{key}={value}")]);
+            }
+        }
+        args
+    }
+}
+
+static DURATION: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)").unwrap());
+
+static AUDIO_CODEC: Lazy<Regex> = Lazy::new(|| Regex::new(r"Stream #.*Audio: (\w+)").unwrap());
+
+static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^\s{4}(\w+)\s*:\s?(.*)$").unwrap());
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioInfo {
@@ -27,6 +132,8 @@ pub struct AudioInfo {
     pub title: String,
     pub artist: String,
     pub has_cover: bool,
+    /// ffmpeg's name for the codec, such as "mp3", "aac" or "opus".
+    pub codec: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,35 +157,93 @@ impl ClipSpec {
     }
 }
 
-pub fn format_time(seconds: f64, precise: bool) -> String {
-    let sec = seconds.max(0.0);
-    let hours = (sec / 3600.0).floor() as u64;
-    let rem = sec % 3600.0;
-    let minutes = (rem / 60.0).floor() as u64;
-    let secs = rem % 60.0;
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportOptions {
+    /// A key from `AUDIO_FORMATS`.
+    pub format: String,
+    pub bitrate: String,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub gain_db: f64,
+    pub crossfade: f64,
+    pub normalize: bool,
+    pub title: String,
+    pub artist: String,
+    /// Takes the cover of the first clip along. Only set this when it has one.
+    pub keep_cover: bool,
+}
 
-    if precise {
-        let sec_str = format!("{:04.1}", secs);
-        if hours >= 1 {
-            format!("{}:{:02}:{}", hours, minutes, sec_str)
-        } else {
-            format!("{}:{}", minutes, sec_str)
-        }
-    } else {
-        let sec_int = secs.floor() as u64;
-        if hours >= 1 {
-            format!("{}:{:02}:{:02}", hours, minutes, sec_int)
-        } else {
-            format!("{}:{:02}", minutes, sec_int)
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            format: "mp3".to_string(),
+            bitrate: "320".to_string(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+            gain_db: 0.0,
+            crossfade: 0.0,
+            normalize: false,
+            title: String::new(),
+            artist: String::new(),
+            keep_cover: false,
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportError {
+    Cancelled,
+    NoClips,
+    /// The chosen file is one of the clips.
+    SameFile,
+    FfmpegMissing,
+    Failed(String),
+}
+
+impl ExportError {
+    /// The reason in the current interface language.
+    pub fn message(&self) -> String {
+        match self {
+            ExportError::Cancelled => t("ed_export_cancelled", &[]),
+            ExportError::NoClips => t("ed_err_no_clips", &[]),
+            ExportError::SameFile => t("ed_err_same_file", &[]),
+            ExportError::FfmpegMissing => t("err_no_ffmpeg", &[]),
+            ExportError::Failed(reason) => t("ed_err_export", &[("error", reason)]),
+        }
+    }
+}
+
+pub fn format_time(seconds: f64, precise: bool) -> String {
+    let seconds = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    // Round once, before splitting: 119.97 s is "2:00.0" and not "1:60.0".
+    let text = if precise {
+        format!("{seconds:.1}")
+    } else {
+        format!("{}", seconds.floor())
+    };
+    let (whole, tenths) = text.split_once('.').unwrap_or((&text, ""));
+    let whole: u64 = whole.parse().unwrap_or(0);
+    let (hours, minutes, secs) = (whole / 3600, whole / 60 % 60, whole % 60);
+
+    let mut result = if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    };
+    if precise {
+        result.push('.');
+        result.push_str(tenths);
+    }
+    result
+}
+
+/// Reads "1:23.5", "83,5" or "1:02:03" as seconds.
 pub fn parse_time(text: &str) -> Result<f64, String> {
     let cleaned = text.trim().replace(',', ".");
-    if cleaned.is_empty() {
-        return Err("empty time".to_string());
-    }
     let parts: Vec<&str> = cleaned.split(':').collect();
     if parts.len() > 3 {
         return Err(text.to_string());
@@ -86,11 +251,12 @@ pub fn parse_time(text: &str) -> Result<f64, String> {
 
     let mut total = 0.0;
     for part in parts {
-        let val: f64 = part.parse().map_err(|_| text.to_string())?;
-        if val < 0.0 {
+        // `parse` also takes "nan" and "inf", which no later range check would catch.
+        let value: f64 = part.parse().map_err(|_| text.to_string())?;
+        if !value.is_finite() || value < 0.0 {
             return Err(text.to_string());
         }
-        total = total * 60.0 + val;
+        total = total * 60.0 + value;
     }
     Ok(total)
 }
@@ -108,143 +274,117 @@ pub fn effective_crossfade(clips: &[ClipSpec], crossfade: f64) -> f64 {
 
 pub fn output_duration(clips: &[ClipSpec], crossfade: f64) -> f64 {
     let total: f64 = clips.iter().map(|c| c.length()).sum();
-    let xf = effective_crossfade(clips, crossfade);
-    (total - xf * (clips.len() - 1) as f64).max(0.0)
+    let joins = clips.len().saturating_sub(1) as f64;
+    (total - effective_crossfade(clips, crossfade) * joins).max(0.0)
 }
 
 pub fn probe<P: AsRef<Path>>(path: P) -> Result<AudioInfo, String> {
-    let ffmpeg = get_ffmpeg_path().ok_or_else(|| "FFmpeg not found".to_string())?;
-    let output = Command::new(&ffmpeg)
-        .args(["-hide_banner", "-i", &path.as_ref().to_string_lossy()])
+    let ffmpeg = get_ffmpeg_path().ok_or_else(|| t("err_no_ffmpeg", &[]))?;
+    probe_with(&ffmpeg, path.as_ref())
+}
+
+pub fn probe_with(ffmpeg: &Path, path: &Path) -> Result<AudioInfo, String> {
+    let output = background_command(ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
         .output()
-        .map_err(|e| format!("Failed to run ffmpeg: {}", e))?;
+        .map_err(|e| format!("ffmpeg: {e}"))?;
+    // Without an output file ffmpeg always ends with an error, so its exit code says nothing.
+    parse_probe(&String::from_utf8_lossy(&output.stderr))
+}
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let dur_re = Regex::new(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)").unwrap();
-    let caps = dur_re
-        .captures(&stderr)
-        .ok_or_else(|| "Could not find duration in audio file".to_string())?;
+fn parse_probe(report: &str) -> Result<AudioInfo, String> {
+    let codec = AUDIO_CODEC
+        .captures(report)
+        .map(|found| found[1].to_string());
+    let duration = DURATION
+        .captures(report)
+        .and_then(|found| parse_time(&found[1]).ok());
+    let (Some(codec), Some(duration)) = (codec, duration) else {
+        return Err(t("ed_err_not_audio", &[]));
+    };
 
-    let h: f64 = caps[1].parse().unwrap_or(0.0);
-    let m: f64 = caps[2].parse().unwrap_or(0.0);
-    let s: f64 = caps[3].parse().unwrap_or(0.0);
-    let duration = h * 3600.0 + m * 60.0 + s;
-
-    let has_cover = stderr.contains("(attached pic)");
-
-    let header = stderr.split("Stream #").next().unwrap_or("");
-    let tag_re = Regex::new(r"(?m)^\s{4}(\w+)\s*:\s?(.*)$").unwrap();
-    let mut title = String::new();
-    let mut artist = String::new();
-
-    for tag_caps in tag_re.captures_iter(header) {
-        let key = tag_caps[1].to_lowercase();
-        let val = tag_caps[2].trim().to_string();
-        if key == "title" {
-            title = val;
-        } else if key == "artist" {
-            artist = val;
-        }
-    }
-
+    let header = report.split("Stream #").next().unwrap_or("");
+    let tag = |name: &str| {
+        TAG.captures_iter(header)
+            .filter(|found| found[1].eq_ignore_ascii_case(name))
+            .last()
+            .map(|found| found[2].trim().to_string())
+            .unwrap_or_default()
+    };
     Ok(AudioInfo {
         duration,
-        title,
-        artist,
-        has_cover,
+        title: tag("title"),
+        artist: tag("artist"),
+        has_cover: report.contains("(attached pic)"),
+        codec,
     })
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
+/// Loudness over time in `buckets` equal steps, scaled so that the loudest one is 1.
 pub fn load_peaks<P: AsRef<Path>>(
     path: P,
     duration: f64,
     buckets: usize,
+    cancel: &AtomicBool,
 ) -> Result<Vec<f32>, String> {
-    let ffmpeg = get_ffmpeg_path().ok_or_else(|| "FFmpeg not found".to_string())?;
+    let ffmpeg = get_ffmpeg_path().ok_or_else(|| t("err_no_ffmpeg", &[]))?;
     let rate = (2_000_000.0 / duration.max(1.0))
         .round()
         .clamp(400.0, 8000.0) as u32;
 
-    let output = Command::new(&ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &path.as_ref().to_string_lossy(),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            &rate.to_string(),
-            "-f",
-            "s16le",
-            "-",
-        ])
-        .output()
-        .map_err(|e| format!("FFmpeg failed: {}", e))?;
-
-    let bytes = output.stdout;
-    let sample_count = bytes.len() / 2;
-    if sample_count == 0 {
-        return Ok(vec![0.0; buckets]);
+    let mut command = background_command(ffmpeg);
+    command
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path.as_ref())
+        .args(["-vn", "-ac", "1", "-ar", &rate.to_string()])
+        .args(["-f", "s16le", "-"]);
+    let (finished, bytes) = run_capture(&mut command, cancel).map_err(|e| e.to_string())?;
+    if bytes.len() < 2 && !finished.status.success() {
+        return Err(finished.reason("ffmpeg"));
     }
-
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in bytes.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-        samples.push(s);
-    }
-
-    let step = (samples.len() / buckets).max(1);
-    let mut peaks = Vec::with_capacity(buckets);
-
-    for chunk in samples.chunks(step) {
-        let max_val = chunk
-            .iter()
-            .copied()
-            .map(|x| (x as f32).abs())
-            .fold(0.0f32, f32::max);
-        peaks.push(max_val / 32768.0);
-    }
-
-    let top = peaks.iter().copied().fold(0.0f32, f32::max).max(1.0);
-    for p in &mut peaks {
-        *p /= top;
-    }
-
-    Ok(peaks)
+    Ok(peaks_of(&bytes, buckets))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_export_command(
+fn peaks_of(pcm: &[u8], buckets: usize) -> Vec<f32> {
+    let (samples, _) = pcm.as_chunks::<2>();
+    let count = buckets.min(samples.len());
+    let mut peaks: Vec<f32> = (0..count)
+        .map(|i| {
+            let range = i * samples.len() / count..(i + 1) * samples.len() / count;
+            samples[range]
+                .iter()
+                .map(|bytes| f32::from(i16::from_le_bytes(*bytes)).abs())
+                .fold(0.0, f32::max)
+        })
+        .collect();
+
+    let top = peaks.iter().copied().fold(0.0, f32::max);
+    if top > 0.0 {
+        for peak in &mut peaks {
+            *peak /= top;
+        }
+    }
+    peaks
+}
+
+/// The ffmpeg arguments for cutting, joining and encoding `clips` into `out_path`.
+pub fn build_export_args(
     clips: &[ClipSpec],
-    out_path: &str,
-    fmt: &str,
-    bitrate: &str,
-    fade_in: f64,
-    fade_out: f64,
-    gain_db: f64,
-    crossfade: f64,
-    normalize: bool,
-    title: &str,
-    artist: &str,
-    keep_cover: bool,
-) -> Result<Vec<String>, String> {
+    out_path: &Path,
+    options: &ExportOptions,
+) -> Result<Vec<OsString>, ExportError> {
     if clips.is_empty() {
-        return Err("no clips".to_string());
+        return Err(ExportError::NoClips);
     }
-    if !EXPORT_CODECS.contains_key(fmt) {
-        return Err(format!("unsupported format {}", fmt));
-    }
-    let ffmpeg = get_ffmpeg_path()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "ffmpeg".to_string());
+    let format = audio_format(&options.format)
+        .ok_or_else(|| ExportError::Failed(format!("format: {}", options.format)))?;
 
-    let mut cmd = vec![ffmpeg, "-hide_banner".to_string(), "-y".to_string()];
-
+    let mut args: Vec<String> = ["-hide_banner", "-v", "error", "-nostdin", "-y"]
+        .map(String::from)
+        .to_vec();
     for clip in clips {
-        cmd.extend([
+        args.extend([
             "-ss".to_string(),
             format!("{:.3}", clip.start),
             "-t".to_string(),
@@ -262,7 +402,7 @@ pub fn build_export_command(
         ));
     }
 
-    let xf = effective_crossfade(clips, crossfade);
+    let xf = effective_crossfade(clips, options.crossfade);
     let joined = if clips.len() == 1 {
         "c0".to_string()
     } else if xf > 0.0 {
@@ -285,150 +425,124 @@ pub fn build_export_command(
         "j".to_string()
     };
 
-    let total = output_duration(clips, crossfade);
+    let total = output_duration(clips, options.crossfade);
     let mut effects = Vec::new();
 
-    if fade_in > 0.0 {
-        effects.push(format!("afade=t=in:st=0:d={:.3}", fade_in.min(total)));
-    }
-    if fade_out > 0.0 {
-        let fo = fade_out.min(total);
+    if options.fade_in > 0.0 {
         effects.push(format!(
-            "afade=t=out:st={:.3}:d={:.3}",
-            (total - fo).max(0.0),
-            fo
+            "afade=t=in:st=0:d={:.3}",
+            options.fade_in.min(total)
         ));
     }
-    if gain_db.abs() > 0.001 {
-        effects.push(format!("volume={:+.1}dB", gain_db));
+    if options.fade_out > 0.0 {
+        let length = options.fade_out.min(total);
+        effects.push(format!(
+            "afade=t=out:st={:.3}:d={length:.3}",
+            (total - length).max(0.0),
+        ));
     }
-    if normalize {
+    if options.gain_db.abs() > 0.001 {
+        effects.push(format!("volume={:+.1}dB", options.gain_db));
+    }
+    if options.normalize {
         effects.push("loudnorm=I=-14:TP=-1.5:LRA=11".to_string());
     }
+    // loudnorm raises the sample rate to 192 kHz, so bring it back at the end.
     effects.push(format!("aresample={}", SAMPLE_RATE));
 
     filters.push(format!("[{}]{}[out]", joined, effects.join(",")));
 
-    cmd.push("-filter_complex".to_string());
-    cmd.push(filters.join(";"));
-
-    cmd.push("-map".to_string());
-    cmd.push("[out]".to_string());
-
-    if keep_cover && COVER_FORMATS.contains(&fmt) {
-        cmd.extend([
-            "-map".to_string(),
-            "0:v:0?".to_string(),
-            "-c:v".to_string(),
-            "copy".to_string(),
-            "-disposition:v:0".to_string(),
-            "attached_pic".to_string(),
-            "-metadata:s:v".to_string(),
-            "title=Album cover".to_string(),
-            "-metadata:s:v".to_string(),
-            "comment=Cover (front)".to_string(),
-        ]);
+    args.extend(["-filter_complex".to_string(), filters.join(";")]);
+    args.extend(["-map", "[out]"].map(String::from));
+    if options.keep_cover && format.cover {
+        args.extend(["-map", "0:v:0?", "-c:v", "copy"].map(String::from));
+        args.extend(COVER_ARGS.map(String::from));
     }
+    args.extend(format.encoder_args(&options.bitrate));
+    args.extend(["-map_metadata", "-1", "-map_chapters", "-1"].map(String::from));
+    args.extend(format.tag_args(&options.title, &options.artist));
+    args.extend(["-progress", "pipe:1", "-nostats"].map(String::from));
 
-    if let Some(codec_args) = EXPORT_CODECS.get(fmt) {
-        for arg in codec_args {
-            cmd.push(arg.to_string());
-        }
-    }
-
-    if fmt == "mp3" {
-        cmd.extend([
-            "-b:a".to_string(),
-            format!("{}k", bitrate),
-            "-id3v2_version".to_string(),
-            "3".to_string(),
-            "-write_id3v1".to_string(),
-            "1".to_string(),
-        ]);
-    } else if fmt == "m4a" {
-        cmd.extend(["-b:a".to_string(), "256k".to_string()]);
-    }
-
-    cmd.extend([
-        "-ar".to_string(),
-        SAMPLE_RATE.to_string(),
-        "-map_metadata".to_string(),
-        "-1".to_string(),
-        "-map_chapters".to_string(),
-        "-1".to_string(),
-    ]);
-
-    if !title.is_empty() {
-        cmd.extend(["-metadata".to_string(), format!("title={}", title)]);
-    }
-    if !artist.is_empty() {
-        cmd.extend(["-metadata".to_string(), format!("artist={}", artist)]);
-    }
-
-    cmd.extend([
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-nostats".to_string(),
-        out_path.to_string(),
-    ]);
-
-    Ok(cmd)
+    let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    args.push(out_path.into());
+    Ok(args)
 }
 
-pub fn run_export<F>(
-    cmd: &[String],
-    total_seconds: f64,
-    progress_callback: Option<F>,
-    cancel_flag: Option<Arc<AtomicBool>>,
-) -> Result<(), String>
-where
-    F: Fn(f64) + Send + 'static,
-{
-    if cmd.is_empty() {
-        return Err("empty command".to_string());
+/// Exports to `target`. The file only takes that name once it is complete: a failed or
+/// cancelled export leaves nothing behind and keeps an older file with that name.
+pub fn export_audio(
+    clips: &[ClipSpec],
+    target: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(f64),
+) -> Result<(), ExportError> {
+    let ffmpeg = get_ffmpeg_path().ok_or(ExportError::FfmpegMissing)?;
+    export_with(&ffmpeg, clips, target, options, cancel, on_progress)
+}
+
+pub fn export_with(
+    ffmpeg: &Path,
+    clips: &[ClipSpec],
+    target: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(f64),
+) -> Result<(), ExportError> {
+    if clips
+        .iter()
+        .any(|clip| same_file(Path::new(&clip.path), target))
+    {
+        return Err(ExportError::SameFile);
     }
 
-    let mut child = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to spawn ffmpeg: {}", e))?;
+    let folder = target.parent().unwrap_or(Path::new(""));
+    let partial = PartialFile::new(folder, &options.format);
+    let args = build_export_args(clips, partial.path(), options)?;
+    let total = output_duration(clips, options.crossfade);
 
-    let stdout = child.stdout.take().expect("stdout");
-    let reader = BufReader::new(stdout);
-    let time_re = Regex::new(r"out_time=(\d+):(\d+):(\d+(?:\.\d+)?)").unwrap();
-
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(ref cf) = cancel_flag {
-            if cf.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                return Err("cancelled".to_string());
-            }
+    let mut command = background_command(ffmpeg);
+    command.args(args);
+    let finished = run_lines(&mut command, cancel, |line| {
+        let done = line
+            .strip_prefix("out_time=")
+            .and_then(|time| parse_time(time).ok());
+        if let Some(done) = done.filter(|_| total > 0.0) {
+            on_progress((done / total).min(1.0));
         }
-
-        if let Some(caps) = time_re.captures(&line) {
-            if let Some(ref cb) = progress_callback {
-                if total_seconds > 0.0 {
-                    let h: f64 = caps[1].parse().unwrap_or(0.0);
-                    let m: f64 = caps[2].parse().unwrap_or(0.0);
-                    let s: f64 = caps[3].parse().unwrap_or(0.0);
-                    let done = h * 3600.0 + m * 60.0 + s;
-                    cb((done / total_seconds).clamp(0.0, 1.0));
-                }
-            }
-        }
+    })
+    .map_err(|error| match error {
+        ProcessError::Cancelled => ExportError::Cancelled,
+        other => ExportError::Failed(format!("ffmpeg: {other}")),
+    })?;
+    if !finished.status.success() {
+        return Err(ExportError::Failed(finished.reason("ffmpeg")));
     }
 
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("FFmpeg failed with exit code {:?}", status.code()));
-    }
+    partial
+        .save_as(target)
+        .map_err(|e| ExportError::Failed(format!("{}: {e}", target.display())))
+}
 
-    if let Some(ref cb) = progress_callback {
-        cb(1.0);
+/// Writes the selected part to a WAV file for listening, without effects. Returns its length.
+pub fn render_preview(clip: &ClipSpec, wav: &Path, cancel: &AtomicBool) -> Result<f64, String> {
+    let ffmpeg = get_ffmpeg_path().ok_or_else(|| t("err_no_ffmpeg", &[]))?;
+    let length = clip.length().min(MAX_PREVIEW_SECONDS);
+    let mut command = background_command(ffmpeg);
+    command
+        .args(["-v", "error", "-nostdin", "-y"])
+        .args(["-ss", &format!("{:.3}", clip.start)])
+        .args(["-t", &format!("{length:.3}")])
+        .args(["-i", &clip.path])
+        .args(["-vn", "-ac", "2", "-ar", &SAMPLE_RATE.to_string()])
+        .args(["-c:a", "pcm_s16le"])
+        .arg(wav);
+    let finished = run_lines(&mut command, cancel, |_| {}).map_err(|e| e.to_string())?;
+    if finished.status.success() {
+        Ok(length)
+    } else {
+        Err(finished.reason("ffmpeg"))
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -441,6 +555,14 @@ mod tests {
         assert_eq!(format_time(3723.0, true), "1:02:03.0");
         assert_eq!(format_time(213.4, false), "3:33");
         assert_eq!(format_time(-5.0, true), "0:00.0");
+        assert_eq!(format_time(f64::NAN, true), "0:00.0");
+    }
+
+    #[test]
+    fn test_format_time_rounds_into_the_next_minute() {
+        assert_eq!(format_time(119.97, true), "2:00.0");
+        assert_eq!(format_time(3599.96, true), "1:00:00.0");
+        assert_eq!(format_time(119.97, false), "1:59");
     }
 
     #[test]
@@ -465,5 +587,119 @@ mod tests {
         assert_eq!(effective_crossfade(&clips[..1], 5.0), 0.0);
         assert!((output_duration(&clips, 1.0) - 12.0).abs() < 1e-4);
         assert!((output_duration(&clips, 0.0) - 13.0).abs() < 1e-4);
+    }
+    #[test]
+    fn test_parse_time_rejects_what_is_not_a_time() {
+        for text in ["nan", "inf", "-inf", "1:nan", "infinity", ":", "1:"] {
+            assert!(parse_time(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_output_duration_without_clips() {
+        assert_eq!(output_duration(&[], 2.0), 0.0);
+    }
+
+    #[test]
+    fn test_parse_probe_reads_tags_codec_and_cover() {
+        let report = "Input #0, mp3, from 'x.mp3':
+  Metadata:
+    title           : Nơi Này Có Anh
+    artist          : SƠN TÙNG M-TP
+    comment         : a : b
+  Duration: 00:04:20.05, start: 0.025057, bitrate: 321 kb/s
+  Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 320 kb/s
+      Metadata:
+        title           : not this one
+  Stream #0:1: Video: mjpeg (Baseline), yuvj420p, 600x600, 90k tbr (attached pic)";
+        let info = parse_probe(report).unwrap();
+        assert!((info.duration - 260.05).abs() < 1e-9);
+        assert_eq!(info.title, "Nơi Này Có Anh");
+        assert_eq!(info.artist, "SƠN TÙNG M-TP");
+        assert_eq!(info.codec, "mp3");
+        assert!(info.has_cover);
+    }
+
+    #[test]
+    fn test_parse_probe_rejects_files_without_sound() {
+        let picture = "Input #0, png_pipe, from 'x.png':
+  Duration: N/A, bitrate: N/A
+  Stream #0:0: Video: png, rgba(pc), 64x64, 25 fps";
+        assert!(parse_probe(picture).is_err());
+        let silent_video = "Input #0, mov, from 'x.mp4':
+  Duration: 00:00:05.00, start: 0.000000, bitrate: 90 kb/s
+  Stream #0:0(und): Video: h264 (High), yuv420p, 640x360";
+        assert!(parse_probe(silent_video).is_err());
+        assert!(parse_probe("x.mp3: No such file or directory").is_err());
+    }
+
+    #[test]
+    fn test_peaks_are_scaled_to_the_loudest_one() {
+        let quiet: Vec<u8> = [100i16, -400, 50, 200]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(peaks_of(&quiet, 2), [1.0, 0.5]);
+        assert_eq!(peaks_of(&quiet, 4), [0.25, 1.0, 0.125, 0.5]);
+        assert_eq!(peaks_of(&quiet, 100).len(), 4);
+        assert_eq!(peaks_of(&[0; 8], 2), [0.0, 0.0]);
+        assert!(peaks_of(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn test_format_table() {
+        let mp3 = audio_format("mp3").unwrap();
+        assert_eq!(
+            mp3.encoder_args("192").join(" "),
+            "-c:a libmp3lame -b:a 192k -ar 44100"
+        );
+        let flac = audio_format("flac").unwrap();
+        assert_eq!(
+            flac.encoder_args("192").join(" "),
+            "-c:a flac -sample_fmt s16 -ar 44100"
+        );
+        assert!(audio_format("ogg").is_none());
+        assert!(is_mp3_bitrate("128") && !is_mp3_bitrate("999"));
+    }
+
+    #[test]
+    fn test_export_needs_clips_and_a_known_format() {
+        let out = Path::new("out.mp3");
+        let options = ExportOptions::default();
+        assert_eq!(
+            build_export_args(&[], out, &options),
+            Err(ExportError::NoClips)
+        );
+        let odd = ExportOptions {
+            format: "ogg".to_string(),
+            ..options
+        };
+        let clips = [ClipSpec::new("a.mp3", 0.0, 1.0)];
+        assert!(matches!(
+            build_export_args(&clips, out, &odd),
+            Err(ExportError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn test_export_never_overwrites_one_of_its_clips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let song = tmp.path().join("song.mp3");
+        std::fs::write(&song, "original").unwrap();
+        let clips = [
+            ClipSpec::new("other.mp3", 0.0, 1.0),
+            ClipSpec::new(song.to_string_lossy(), 0.0, 1.0),
+        ];
+        // The check comes before anything runs, so this needs no ffmpeg.
+        let result = export_with(
+            Path::new("no-such-ffmpeg"),
+            &clips,
+            &song,
+            &ExportOptions::default(),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        assert_eq!(result, Err(ExportError::SameFile));
+        assert_eq!(std::fs::read_to_string(&song).unwrap(), "original");
     }
 }

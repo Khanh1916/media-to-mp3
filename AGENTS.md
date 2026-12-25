@@ -26,15 +26,19 @@ media-to-mp3/
 ├── AGENTS.md             # Universal AI Agent Specification
 ├── CLAUDE.md             # Claude Code development guidelines
 ├── .cursorrules          # Cursor AI IDE rules
-├── run.bat               # Windows launcher & auto-builder
-├── run.sh                # Linux / macOS launcher script
+├── run.bat               # Builds what changed, then starts the app (Windows)
+├── run.sh                # Same for Linux / macOS
 ├── src/
 │   ├── main.rs           # Entry point: CLI dispatching & GUI bootstrap
 │   ├── lib.rs            # Library root exporting all submodules
-│   ├── gui.rs            # Native eframe/egui GUI & interactive waveform canvas
-│   ├── audio.rs          # FFmpeg engine: probe, load_peaks, export, filters
+│   ├── gui.rs            # Native eframe/egui window, download tab & queue
+│   ├── gui/editor_tab.rs # Editor tab: clip list, waveform, effects, export
+│   ├── editor.rs         # Editor rules & background work, without drawing code
+│   ├── audio.rs          # AUDIO_FORMATS table & FFmpeg engine: probe, load_peaks, export
 │   ├── downloader.rs     # yt-dlp wrapper & title cleansing / regex parser
 │   ├── queue.rs          # Thread-safe download queue (Arc<Mutex<...>>)
+│   ├── process.rs        # Runs ffmpeg & yt-dlp: no console window, no hang, quick cancel
+│   ├── files.rs          # Safe file names, temp folders, complete-or-nothing saves
 │   ├── clipboard.rs      # Cross-platform clipboard listener thread
 │   ├── config.rs         # Safe atomic JSON settings storage
 │   ├── i18n.rs           # Bilingual translation engine (VI/EN)
@@ -43,15 +47,20 @@ media-to-mp3/
 │   ├── version.rs        # Semantic version definition
 │   └── strings.json      # Embedded bilingual dictionary
 ├── tests/
-│   └── test_rust_suite.rs # Integration & regression test suite
+│   ├── external_tools.rs # Downloads & exports with stand-in tools (and the real ffmpeg)
+│   ├── gui.rs            # Drives the window without a screen
+│   └── test_rust_suite.rs # Audio, settings, link & title tests
 └── .github/              # CI/CD workflows, issue & PR templates
 ```
 
 ### Module Responsibilities
 - **`src/main.rs`**: Evaluates CLI arguments. If URLs or flags like `--check`, `--monitor`, `--cli` are supplied, it runs in headless CLI mode; otherwise, it boots `gui::run_gui()`.
-- **`src/gui.rs`**: Implements `eframe::App`. Features an Obsidian/Slate dark palette (`#0f1117`, `#181c26`), custom tab routing (Download Queue vs Audio Editor), interactive draggable waveform markers, and native file dialogs via `rfd`.
-- **`src/audio.rs`**: Executes FFmpeg commands. Extracts audio peaks as raw PCM s16le for waveform rendering, manages audio cutting/joining, applies `afade`, `volume`, and EBU R128 `loudnorm` filters.
-- **`src/downloader.rs`**: Cleanses noisy titles into clean `Artist – Title` tags, resolves streams via `yt-dlp`, embeds high-resolution cover art, and writes ID3v2.3 tags.
+- **`src/gui.rs`**: Implements `eframe::App`. Features an Obsidian/Slate dark palette (`#0f1117`, `#181c26`), custom tab routing (Download Queue vs Audio Editor), the banner that asks about copied links, and native file dialogs via `rfd`. `logic` also runs while the window is minimized, `ui` only when something is drawn.
+- **`src/gui/editor_tab.rs`** and **`src/editor.rs`**: The editor. The tab draws the clip list, the draggable waveform markers and the export row. `editor.rs` holds the rules (where a marker may go, how clips are ordered) and does the slow work on background threads.
+- **`src/audio.rs`**: Holds the `AUDIO_FORMATS` table and executes FFmpeg commands. Extracts audio peaks as raw PCM s16le for waveform rendering, manages audio cutting/joining, applies `afade`, `volume`, and EBU R128 `loudnorm` filters.
+- **`src/downloader.rs`**: Cleanses noisy titles into clean `Artist – Title` tags and turns a link into a file. `yt-dlp` downloads into a temporary folder, one FFmpeg pass encodes (or copies) the stream and adds tags and cover, then the finished file moves into the user's folder.
+- **`src/process.rs`**: The only place that starts `ffmpeg` and `yt-dlp`. It opens no console window, reads stdout and stderr at the same time (a full pipe would block the tool), and stops the whole process tree on cancel.
+- **`src/files.rs`**: Safe file names, temporary folders, and `PartialFile`, which gives an output its real name only once it is complete.
 - **`src/queue.rs`**: Manages background download concurrency, progress tracking, status transitions (`pending` -> `downloading` -> `converting` -> `done`/`error`/`cancelled`), retry, and cancellation.
 
 ---
@@ -106,6 +115,7 @@ When contributing code, you MUST adhere to the following principles:
    - The queue and downloader operate across background threads.
    - Always minimize mutex lock durations. Do NOT perform blocking network calls, FFmpeg commands, or file I/O while holding a mutex lock guard.
    - Use `std::sync::atomic` types (`AtomicBool`, `AtomicUsize`) for simple state flags.
+   - Start external tools through `process::background_command` with `run_lines` or `run_capture`. Never pass a title, link or file name through a shell.
 
 3. **User Interface (GUI) Guidelines**:
    - Respect the established design language: professional Obsidian/Slate theme (`#0f1117`, `#181c26`), subtle Indigo accents (`#6366f1`), high contrast text.
@@ -114,7 +124,8 @@ When contributing code, you MUST adhere to the following principles:
    - Ensure all UI strings are localized through `crate::i18n::t("key", &[...])`.
 
 4. **Testing Requirements**:
-   - Every new feature or bug fix must include corresponding unit tests in the module or integration tests in `tests/test_rust_suite.rs`.
+   - Every new feature or bug fix must include corresponding unit tests in the module or integration tests in `tests/`.
+   - Do not use `-frames:v` or `-shortest` when attaching a cover: FFmpeg then ends the song together with the picture.
    - Tests must run offline without requiring external network connections.
 
 ---
@@ -127,6 +138,6 @@ When contributing code, you MUST adhere to the following principles:
 3. Verify with `cargo test`.
 
 ### Adding a new Audio Format
-1. Update format options in `src/downloader.rs` and `src/audio.rs`.
-2. Add the corresponding format pill in `src/gui.rs`.
-3. Add format test cases to `tests/test_rust_suite.rs`.
+1. Add an entry to `AUDIO_FORMATS` in `src/audio.rs`. The GUI, the CLI and the downloader read that table.
+2. Add a `fmt_hint_<key>` text to `src/strings.json` for each language.
+3. Add the format to the cases in `tests/external_tools.rs`.

@@ -2,7 +2,7 @@
 
 ## Context & Technology Stack
 - You are working on **Media to MP3**, a pure Rust 2021 desktop application and CLI tool.
-- Main crates: `eframe = "0.37"`, `egui = "0.37"`, `rfd = "0.15"`, `clap = "4.5"`, `serde = "1.0"`, `indicatif = "0.17"`, `which = "7.0"`, `arboard = "3.4"`.
+- Main crates: `eframe = "0.37"`, `egui = "0.37"`, `rfd = "0.18"`, `clap = "4.5"`, `serde = "1.0"`, `indicatif = "0.18"`, `which = "8.0"`, `arboard = "3.4"`.
 - External binaries: `ffmpeg` and `yt-dlp`.
 - NO Python dependencies or runtimes are allowed in this repository.
 
@@ -19,11 +19,12 @@
    - Avoid `.unwrap()` or `.expect()` in library code (`src/audio.rs`, `src/downloader.rs`, `src/queue.rs`, `src/config.rs`).
    - Propagate errors using `?` or map them to clean user-facing error strings.
 2. **Concurrency**:
-   - Keep Mutex locks short and scoped. Never perform process execution (`Command::new`) or file I/O inside a lock guard.
-3. **UI / Styling (`src/gui.rs`)**:
+   - Keep Mutex locks short and scoped. Never perform process execution or file I/O inside a lock guard.
+   - Start `ffmpeg` and `yt-dlp` only through `src/process.rs`. It hides the console window, reads both pipes and stops child processes on cancel.
+3. **UI / Styling (`src/gui.rs`, `src/gui/editor_tab.rs`)**:
    - Follow the established dark theme: Slate/Obsidian (`#0f1117`, `#181c26`), Indigo accent (`#6366f1`).
    - Do NOT use generic AI template styles (no neon glow, no rainbow gradients).
    - Use `rfd` for native OS file pickers.
    - All text must use `i18n::t("key", &[("arg", value)])`.
 4. **Testing**:
-   - Ensure all automated unit and integration tests in `tests/test_rust_suite.rs` pass before finishing tasks.
+   - Ensure all unit tests and the integration tests in `tests/` pass before finishing tasks.

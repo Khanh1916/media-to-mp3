@@ -10,10 +10,14 @@ Welcome, Gemini / Antigravity agent! This repository has been completely convert
 
 ## Module Map
 - `src/main.rs`: Application dispatcher (GUI vs CLI).
-- `src/gui.rs`: Native desktop GUI (eframe/egui) with dark slate styling and audio waveform editor.
-- `src/audio.rs`: FFmpeg process wrapper, waveform peak sampler, cutting, and joining.
+- `src/gui.rs`: Native desktop GUI (eframe/egui) with dark slate styling, download tab, and queue.
+- `src/gui/editor_tab.rs`: Editor tab with clip list, waveform, effects, and export.
+- `src/editor.rs`: Clip list, cut mark rules, and background work of the editor, without drawing code.
+- `src/audio.rs`: Format table, waveform peak sampler, cutting, and joining with FFmpeg.
 - `src/downloader.rs`: yt-dlp wrapper and title/metadata regex cleaner.
 - `src/queue.rs`: Background multi-threaded download queue.
+- `src/process.rs`: Runs `ffmpeg` and `yt-dlp` without a console window and stops them on cancel. Use it for every external tool.
+- `src/files.rs`: Safe file names, temporary folders, and complete-or-nothing saves.
 - `src/clipboard.rs`: Smart clipboard auto-detection thread.
 - `src/config.rs`: Safe atomic settings storage.
 - `src/i18n.rs`: English / Vietnamese localization loader.
