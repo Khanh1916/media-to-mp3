@@ -22,7 +22,7 @@ path = "src/main.rs"
 [dependencies]
 # Render with glow (OpenGL) instead of eframe's default wgpu: idle RAM stays near 55 MB
 # instead of ~420 MB, and the release binary is about 5 MB smaller.
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
@@ -52,7 +52,7 @@ winit = "0.30"
 
 # Job objects (stop yt-dlp together with everything it started), opening files, previews.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Security",
